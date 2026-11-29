@@ -1,9 +1,9 @@
 {
-  "versionCode": 15,
-  "versionName": "2.6.2",
-  "apkUrl": "https://github.com/hoshino01024/BiliParser/releases/download/v2.6.2/BiliParser.apk",
-  "size": 86908,
-  "sha256": "3d293d3009b8a6fe1d37743b3828cab5401a1d0b568268a41c211fbeba5acbf0",
-  "changelog": "· 首页「清空」按钮不再竖排（按钮文字统一单行，窄屏/大字体也不会拆行）\n· 去掉「一键粘贴链接」按钮下方的分隔线\n· 更新方式改叫「应用内更新」，并说明是覆盖安装、数据保留",
+  "versionCode": 16,
+  "versionName": "2.7.0",
+  "apkUrl": "https://github.com/hoshino01024/BiliParser/releases/download/v2.7.0/BiliParser.apk",
+  "size": 91004,
+  "sha256": "7e977b3c7d578d58649ae118cf1297497b1be384d4823b158a6b79a3ee2d99f3",
+  "changelog": "· 解析层改成可热更内核：解析逻辑单独打成 core.dex，App 启动时检查、下载、校验后立即生效，不用安装、不用重启\n· 更新页新增「解析内核」一栏，可以看当前内核版本、手动检查更新\n· 更新检测/下载安装包两条老路保留；界面和播放器改动仍需覆盖安装",
   "force": false
 }
