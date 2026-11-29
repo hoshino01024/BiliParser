@@ -1,9 +1,9 @@
 {
-  "versionCode": 13,
-  "versionName": "2.6",
-  "apkUrl": "https://github.com/hoshino01024/BiliParser/releases/download/v2.6/BiliParser.apk",
+  "versionCode": 14,
+  "versionName": "2.6.1",
+  "apkUrl": "https://github.com/hoshino01024/BiliParser/releases/download/v2.6.1/BiliParser.apk",
   "size": 86908,
-  "sha256": "f99ea4695d62a3ee920bba829fdd7a4436e4e57d77c13c9f3b10c580229b9859",
-  "changelog": "· 新增更新检测：打开 App 自动检查，顶栏设置按钮左边多了更新按钮，有新版本亮红点\n· 更新方式二选一：「热更新」应用内下载后直接调起安装器；「下载安装包」另存到 下载/BiliParser 自己装\n· 更新页可改更新源（GitHub / 任意静态服务器），下载会校验大小和 sha256\n· 支持「跳过此版本」，跳过后再出更新还会提醒\n· 整体 UI 按 Material 3 重做：五级 surface 色板、字体阶梯、40dp 按钮/32dp chip/28dp 对话框、状态层涟漪",
+  "sha256": "c800c3d84d9f5e09c032df16af576c329f964c97690c106e18dfda80bb1f90c6",
+  "changelog": "· 修更新下载：GitHub 资产域名偶发连接超时，失败自动重试 3 次（1.5s / 3s 退避）\n· 其余同 2.6：更新检测 / 热更新与安装包两种方式 / 大小与 sha256 校验 / M3 视觉",
   "force": false
 }
