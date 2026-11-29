@@ -1,9 +1,9 @@
 {
-  "versionCode": 14,
-  "versionName": "2.6.1",
-  "apkUrl": "https://github.com/hoshino01024/BiliParser/releases/download/v2.6.1/BiliParser.apk",
+  "versionCode": 15,
+  "versionName": "2.6.2",
+  "apkUrl": "https://github.com/hoshino01024/BiliParser/releases/download/v2.6.2/BiliParser.apk",
   "size": 86908,
-  "sha256": "c800c3d84d9f5e09c032df16af576c329f964c97690c106e18dfda80bb1f90c6",
-  "changelog": "· 修更新下载：GitHub 资产域名偶发连接超时，失败自动重试 3 次（1.5s / 3s 退避）\n· 其余同 2.6：更新检测 / 热更新与安装包两种方式 / 大小与 sha256 校验 / M3 视觉",
+  "sha256": "3d293d3009b8a6fe1d37743b3828cab5401a1d0b568268a41c211fbeba5acbf0",
+  "changelog": "· 首页「清空」按钮不再竖排（按钮文字统一单行，窄屏/大字体也不会拆行）\n· 去掉「一键粘贴链接」按钮下方的分隔线\n· 更新方式改叫「应用内更新」，并说明是覆盖安装、数据保留",
   "force": false
 }
