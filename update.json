@@ -1,9 +1,9 @@
 {
-  "versionCode": 19,
-  "versionName": "2.8.2",
-  "apkUrl": "https://github.com/hoshino01024/BiliParser/releases/download/v2.8.2/BiliParser.apk",
+  "versionCode": 20,
+  "versionName": "2.8.3",
+  "apkUrl": "https://github.com/hoshino01024/BiliParser/releases/download/v2.8.3/BiliParser.apk",
   "size": 124359,
-  "sha256": "fc5c68ae71d3f1bf6f2f3f374cf227b9f2667832a27b37fded864039f492f3e0",
-  "changelog": "· 更新检查与内核下载加了备用通道：raw.githubusercontent.com / jsDelivr / github.com 下载被网络 reset 时，自动改走 api.github.com（Contents API 取清单和内核、Releases API 取安装包），校验大小和 sha256 不变\n· 更新失败时提示里会带上每个通道的错误，方便判断是网络还是清单问题",
+  "sha256": "04e58c0c9d0bbf5402ff123fcaac40049908ae95ea07d81d553eda5958e551d9",
+  "changelog": "· 更新页重做：第一个按钮「热更新（解析内核，不用安装）」，第二个「应用内下载安装」\n· 更新说明默认折叠 3 行，点一下展开；去掉单独的内核卡片和冗长说明\n· 版本卡直接显示解析内核版本与是否已热更",
   "force": false
 }
