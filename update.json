@@ -1,9 +1,9 @@
 {
-  "versionCode": 20,
-  "versionName": "2.8.3",
-  "apkUrl": "https://github.com/hoshino01024/BiliParser/releases/download/v2.8.3/BiliParser.apk",
+  "versionCode": 21,
+  "versionName": "2.8.4",
+  "apkUrl": "https://github.com/hoshino01024/BiliParser/releases/download/v2.8.4/BiliParser.apk",
   "size": 124359,
-  "sha256": "04e58c0c9d0bbf5402ff123fcaac40049908ae95ea07d81d553eda5958e551d9",
-  "changelog": "· 更新页重做：第一个按钮「热更新（解析内核，不用安装）」，第二个「应用内下载安装」\n· 更新说明默认折叠 3 行，点一下展开；去掉单独的内核卡片和冗长说明\n· 版本卡直接显示解析内核版本与是否已热更",
+  "sha256": "1f3eb2ae88989d08f36b28f79d0b4afcb1b8823c9f990991d1a4dbfe72fe3b5b",
+  "changelog": "· 推特/X 的动图（GIF）修好了：无声 mp4 按动图处理，自动循环，不再停在封面或「播放结束」；请求头被 CDN 拒时自动退回裸请求重试\n· 结果卡封面不再串台：换下一条解析前先清空旧封面，晚到的旧图直接丢弃\n· 看图界面大图摆正：之前方图/横图贴在屏幕左上角，现在按缩放后尺寸居中；放大后拖动边界也按真实缩放算\n· 横竖屏适配：转屏后图集格子和列数重算，大图重新居中，不再出现错位",
   "force": false
 }
