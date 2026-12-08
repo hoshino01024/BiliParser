@@ -1,9 +1,9 @@
 {
-  "versionCode": 16,
-  "versionName": "2.7.0",
-  "apkUrl": "https://github.com/hoshino01024/BiliParser/releases/download/v2.7.0/BiliParser.apk",
-  "size": 91004,
-  "sha256": "7e977b3c7d578d58649ae118cf1297497b1be384d4823b158a6b79a3ee2d99f3",
-  "changelog": "· 解析层改成可热更内核：解析逻辑单独打成 core.dex，App 启动时检查、下载、校验后立即生效，不用安装、不用重启\n· 更新页新增「解析内核」一栏，可以看当前内核版本、手动检查更新\n· 更新检测/下载安装包两条老路保留；界面和播放器改动仍需覆盖安装",
+  "versionCode": 18,
+  "versionName": "2.8.1",
+  "apkUrl": "https://github.com/hoshino01024/BiliParser/releases/download/v2.8.1/BiliParser.apk",
+  "size": 120263,
+  "sha256": "9d460151c63b258ba8f5039e24843871904304f62ff2b295d9d85283563a06d2",
+  "changelog": "· 图集交互重做：点图片=打开大图（不再误触保存），长按=菜单（看大图/保存这张/复制链接）\n· 大图支持双击放大 2.5 倍、双指缩放、放大后拖动、左右滑动翻页\n· 图集支持背景音乐：有音乐时顶栏出现「动图」，点开按顺序自动翻页+放音乐；⋯ 里可「保存背景音乐」\n· 快手图集/单图作品的背景音乐也能解析出来了（解析内核 v4）\n· 播放器改成原生样式：右下角「设置」展开面板，里面选倍速（0.5x~2x）、画面比例（适应/铺满/拉伸）、全屏",
   "force": false
 }
