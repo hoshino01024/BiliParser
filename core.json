@@ -1,8 +1,8 @@
 {
-  "coreVersion": 5,
+  "coreVersion": 6,
   "apiLevel": 1,
-  "url": "https://raw.githubusercontent.com/hoshino01024/BiliParser/main/core-v5.dex",
-  "size": 51252,
-  "sha256": "deac168fae492acf09bb222d20df1c5c2011fd99ac3ec16df07e5b68ed62e0c5",
-  "changelog": "内核 v5：仅版本号前移，解析逻辑与 v4 完全相同——用来验证热更链路（下载 → 校验 → 设只读 → DexClassLoader 生效，全程不装包）。"
+  "url": "https://raw.githubusercontent.com/hoshino01024/BiliParser/main/core-v6.dex",
+  "size": 51492,
+  "sha256": "44ac8ea0d91acc8a6b68bfb0a9c19963b04db1196181dea1b89e4fbd2d778c8e",
+  "changelog": "内核 v6：X/推特的 animated_gif 取流加固（mp4 变体宽松匹配、HLS 兜底），配合 App 2.8.4 的循环播放。"
 }
