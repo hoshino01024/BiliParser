@@ -1,8 +1,8 @@
 {
-  "coreVersion": 2,
+  "coreVersion": 4,
   "apiLevel": 1,
-  "url": "https://raw.githubusercontent.com/hoshino01024/BiliParser/main/core-v2.dex",
-  "size": 44020,
-  "sha256": "abadb83eae834a007cec8e945101e8e98e5b51adadf1390ae0309c5395cf15f8",
-  "changelog": "内核 v2：热更通道验证版（解析逻辑与内置一致，版本号提升用于确认下载/校验/加载/生效整条链路）"
+  "url": "https://raw.githubusercontent.com/hoshino01024/BiliParser/main/core-v4.dex",
+  "size": 51252,
+  "sha256": "467a779dbad1efd6263b6ced00aa29970ab490475d7fc5ff19f4f64f0e58570c",
+  "changelog": "内核 v4：快手图集/单图作品解析背景音乐（atlas.music / single.music + musicCdnList），随图集一起交给界面播放和保存"
 }
