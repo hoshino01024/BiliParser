@@ -1,8 +1,8 @@
 {
-  "coreVersion": 4,
+  "coreVersion": 5,
   "apiLevel": 1,
-  "url": "https://raw.githubusercontent.com/hoshino01024/BiliParser/main/core-v4.dex",
+  "url": "https://raw.githubusercontent.com/hoshino01024/BiliParser/main/core-v5.dex",
   "size": 51252,
-  "sha256": "467a779dbad1efd6263b6ced00aa29970ab490475d7fc5ff19f4f64f0e58570c",
-  "changelog": "内核 v4：快手图集/单图作品解析背景音乐（atlas.music / single.music + musicCdnList），随图集一起交给界面播放和保存"
+  "sha256": "deac168fae492acf09bb222d20df1c5c2011fd99ac3ec16df07e5b68ed62e0c5",
+  "changelog": "内核 v5：仅版本号前移，解析逻辑与 v4 完全相同——用来验证热更链路（下载 → 校验 → 设只读 → DexClassLoader 生效，全程不装包）。"
 }
