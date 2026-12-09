@@ -1,9 +1,9 @@
 {
-  "versionCode": 22,
-  "versionName": "2.8.5",
-  "apkUrl": "https://github.com/hoshino01024/BiliParser/releases/download/v2.8.5/BiliParser.apk",
+  "versionCode": 23,
+  "versionName": "2.8.6",
+  "apkUrl": "https://github.com/hoshino01024/BiliParser/releases/download/v2.8.6/BiliParser.apk",
   "size": 128455,
-  "sha256": "925cc50630009706673cf9ee77edb5fa45368de66d01e9ece523b3293a710cfd",
-  "changelog": "· 系统分享直达：别的 App 里「分享」链接会直接打开本 App 并开始解析\n· 下载不再随页面销毁：改成后台服务，可离开页面/旋转屏幕，完成弹通知\n· 大文件断点续传：中断后接着下，不再从头来\n· 更新检查节流：每天最多自动查一次，其余用缓存\n· 输入框下面显示最近 10 条解析历史，点一下就重解析\n· 画质选择会记住，下次打开还是上次那个\n· 结果卡封面加缓存，重开不重复下载\n· 失败提示更具体：区分「网络不通 / 内容已删 / 接口抽风」",
+  "sha256": "571fb2b6fbc22b2651961c6ddd39bbc64ac4c83f25c1694c6abab0048ba41892",
+  "changelog": "· 下载进度回到软件内显示，并带上实时速度（MB/s / KB/s）\n· 粘贴链接不再自动解析，改成填进输入框、手动点「解析」\n· 解析中「解析」按钮和历史 chips 变灰不可点，带淡入淡出\n· 进度面板、结果卡出现时淡入上移，不再硬切\n· 播放器缓冲时显示「缓冲中…」，加载不再只有干等",
   "force": false
 }
