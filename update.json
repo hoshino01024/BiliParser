@@ -1,9 +1,9 @@
 {
-  "versionCode": 23,
-  "versionName": "2.8.6",
-  "apkUrl": "https://github.com/hoshino01024/BiliParser/releases/download/v2.8.6/BiliParser.apk",
+  "versionCode": 24,
+  "versionName": "2.8.7",
+  "apkUrl": "https://github.com/hoshino01024/BiliParser/releases/download/v2.8.7/BiliParser.apk",
   "size": 128455,
-  "sha256": "571fb2b6fbc22b2651961c6ddd39bbc64ac4c83f25c1694c6abab0048ba41892",
-  "changelog": "· 下载进度回到软件内显示，并带上实时速度（MB/s / KB/s）\n· 粘贴链接不再自动解析，改成填进输入框、手动点「解析」\n· 解析中「解析」按钮和历史 chips 变灰不可点，带淡入淡出\n· 进度面板、结果卡出现时淡入上移，不再硬切\n· 播放器缓冲时显示「缓冲中…」，加载不再只有干等",
+  "sha256": "a19f6684b90e903912ff0287792a370906abb90ec798f1ab091b4a1973a64ae2",
+  "changelog": "· 去掉「解析」按钮下面那排历史文案（看着像残留内容，容易误会）\n· 确认启动不再自动解析：剪贴板只填进输入框，必须手动点「解析」",
   "force": false
 }
