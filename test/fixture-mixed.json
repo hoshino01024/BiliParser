@@ -1,0 +1,65 @@
+{
+ "code": 200,
+ "message": "OK",
+ "tweet": {
+  "text": "中学時代のガキ声でてきたｗｗｗ\n拡散されてたしもう19で時効だから載せますｗｗｗ",
+  "author": {
+   "name": "あゆみん",
+   "screen_name": "starcasting9",
+   "avatar_url": "https://pbs.twimg.com/profile_images/2128422320910077952/6ONlwIRM_200x200.jpg"
+  },
+  "media": {
+   "all": [
+    {
+     "type": "photo",
+     "id": "1",
+     "url": "https://pbs.twimg.com/media/HZ5T1LmaQAEG5gf.png?name=orig",
+     "width": 360,
+     "height": 359
+    },
+    {
+     "type": "video",
+     "id": "2",
+     "url": "https://video.twimg.com/amplify_video/2134235446901387265/vid/avc1/720x910/Sc4g6PNZw7jdIoF3.mp4?tag=14",
+     "thumbnail_url": "https://pbs.twimg.com/amplify_video_thumb/2134235446901387265/img/BCC4HxyIo36Sftfd.jpg",
+     "width": 720,
+     "height": 910,
+     "format": "video/mp4",
+     "formats": [
+      {
+       "url": "https://video.twimg.com/amplify_video/2134235446901387265/pl/9aKaQL8Qjk7qKahR.m3u8?tag=14",
+       "container": "m3u8"
+      },
+      {
+       "url": "https://video.twimg.com/amplify_video/2134235446901387265/vid/avc1/320x404/biu94mznBqGLd3tB.mp4?tag=14",
+       "bitrate": 632000,
+       "container": "mp4"
+      },
+      {
+       "url": "https://video.twimg.com/amplify_video/2134235446901387265/vid/avc1/480x606/MhMcG1wU10ha9Jzm.mp4?tag=14",
+       "bitrate": 950000,
+       "container": "mp4"
+      },
+      {
+       "url": "https://video.twimg.com/amplify_video/2134235446901387265/vid/avc1/720x910/Sc4g6PNZw7jdIoF3.mp4?tag=14",
+       "bitrate": 2176000,
+       "container": "mp4"
+      }
+     ],
+     "variants": [
+      {
+       "url": "https://video.twimg.com/amplify_video/2134235446901387265/pl/9aKaQL8Qjk7qKahR.m3u8?tag=14",
+       "bitrate": 0,
+       "content_type": "application/x-mpegURL"
+      },
+      {
+       "url": "https://video.twimg.com/amplify_video/2134235446901387265/vid/avc1/720x910/Sc4g6PNZw7jdIoF3.mp4?tag=14",
+       "bitrate": 2176000,
+       "content_type": "video/mp4"
+      }
+     ]
+    }
+   ]
+  }
+ }
+}

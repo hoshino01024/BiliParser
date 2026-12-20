@@ -5,6 +5,7 @@ Platforms.java
 MarkFailed.java
 FmtSpeed.java
 SafeName.java
+MixedMedia.java
 # 陈旧残留与临时编译目录
 archive/
 app/

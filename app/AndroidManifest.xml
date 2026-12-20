@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="app.biliparse"
-    android:versionCode="27"
-    android:versionName="3.1.0">
+    android:versionCode="28"
+    android:versionName="3.1.1">
 
     <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34" />
     <uses-permission android:name="android.permission.INTERNET" />
@@ -56,6 +56,27 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="text/plain" />
             </intent-filter>
+            <!-- 部分 App 分享链接时用 text/* 而不是 text/plain，这里一并接住 -->
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/*" />
+            </intent-filter>
+            <!-- 在别的软件里「选中」一段文本 → 分享菜单里出现本 App → 一键解析。
+                 这是「在别的软件选中链接直接跳转」的主路径。 -->
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+            <!-- 「处理文本」入口：浏览器/聊天软件里长按选中一段文字后，
+                 弹出的浮动菜单里出现「视频解析」，点了直接解析这段文字里的链接。 -->
+            <intent-filter>
+                <action android:name="android.intent.action.PROCESS_TEXT" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
             <!-- 直接点链接跳过来：浏览器 / 其他 App 里点 X/推特链接时可选本 App 解析 -->
             <intent-filter android:autoVerify="false">
                 <action android:name="android.intent.action.VIEW" />
@@ -64,6 +85,8 @@
                 <data android:scheme="https" android:host="twitter.com" />
                 <data android:scheme="https" android:host="x.com" />
                 <data android:scheme="https" android:host="www.x.com" />
+                <data android:scheme="https" android:host="mobile.twitter.com" />
+                <data android:scheme="https" android:host="m.twitter.com" />
             </intent-filter>
             <intent-filter android:autoVerify="false">
                 <action android:name="android.intent.action.VIEW" />
@@ -80,6 +103,8 @@
                 <data android:scheme="https" android:host="douyin.com" />
                 <data android:scheme="https" android:host="www.douyin.com" />
                 <data android:scheme="https" android:host="iesdouyin.com" />
+                <data android:scheme="https" android:host="www.iesdouyin.com" />
+                <data android:scheme="https" android:host="v.douyin.com" />
             </intent-filter>
             <intent-filter android:autoVerify="false">
                 <action android:name="android.intent.action.VIEW" />
@@ -95,6 +120,7 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="https" android:host="weibo.com" />
                 <data android:scheme="https" android:host="weibo.cn" />
+                <data android:scheme="https" android:host="m.weibo.cn" />
                 <data android:scheme="https" android:host="t.cn" />
             </intent-filter>
             <intent-filter android:autoVerify="false">
@@ -110,6 +136,8 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="https" android:host="tiktok.com" />
                 <data android:scheme="https" android:host="www.tiktok.com" />
+                <data android:scheme="https" android:host="vm.tiktok.com" />
+                <data android:scheme="https" android:host="vt.tiktok.com" />
             </intent-filter>
             <intent-filter android:autoVerify="false">
                 <action android:name="android.intent.action.VIEW" />

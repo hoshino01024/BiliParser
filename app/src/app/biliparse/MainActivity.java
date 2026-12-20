@@ -111,11 +111,13 @@ public class MainActivity extends Activity {
     /** 解析代次：取消或重开后自增，晚到的旧结果直接丢弃。 */
     private int parseGen;
 
-    /** 后台下载时，软件内进度轮询（读 DownloadService 的静态进度）。 */
+    /** 后台下载时，软件内进度轮询（读 DownloadService 的任务表）。 */
     private final Runnable pollDownload = new Runnable() {
         @Override public void run() {
-            if (DownloadService.running) {
-                showProgress(DownloadService.pct, DownloadService.stage, DownloadService.detail);
+            if (DownloadService.isRunning()) {
+                showProgress(DownloadService.aggregatedPct(),
+                        DownloadService.aggregatedStage(),
+                        DownloadService.aggregatedDetail());
                 main.postDelayed(this, 250);
             } else {
                 hideProgress();
@@ -125,6 +127,8 @@ public class MainActivity extends Activity {
     private String currentPic = "";
     private Parsed current;
     private LinearLayout progressPanel;
+    /** 进度面板的外层容器：独立于结果区，点「清空」也不会把下载进度藏掉。 */
+    private LinearLayout progressHolder;
     private TextView progressStage;
     private TextView progressPct;
     private TextView progressDetail;
@@ -146,16 +150,62 @@ public class MainActivity extends Activity {
         applyChrome();
         buildUi();
         qn = Prefs.get(this).qn();
-        if (getIntent() != null && Intent.ACTION_SEND.equals(getIntent().getAction())) {
-            String shared = getIntent().getStringExtra(Intent.EXTRA_TEXT);
-            if (shared != null && !shared.trim().isEmpty()) {
-                String link = extractLink(shared);
-                String text = link != null ? link : shared.trim();
-                input.setText(text);
-                startParse(text);
+        handleIntent(getIntent());
+        checkUpdateOnLaunch();
+    }
+
+    /**
+     * 跳到对应平台 App（没装则开网页版），方便用户复制链接。
+     * 复制后用「分享 → 视频解析」或直接在本 App 粘贴即可一键解析。
+     */
+    private void jumpToPlatform(String platform, String name) {
+        String pkg = Platforms.appPackage(platform);
+        boolean opened = false;
+        if (!pkg.isEmpty()) {
+            try {
+                Intent it = new Intent(Intent.ACTION_MAIN);
+                it.setPackage(pkg);
+                it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(it);
+                opened = true;
+            } catch (Throwable ignored) {
+                opened = false;
             }
-        } else if (getIntent() != null && Intent.ACTION_VIEW.equals(getIntent().getAction())) {
-            Uri data = getIntent().getData();
+        }
+        if (!opened) {
+            String web = Platforms.appWeb(platform);
+            if (web.isEmpty()) {
+                say("暂时不支持跳转：" + name);
+                return;
+            }
+            try {
+                Intent it = new Intent(Intent.ACTION_VIEW, Uri.parse(web));
+                it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(it);
+                opened = true;
+            } catch (Throwable ignored) {
+                opened = false;
+            }
+        }
+        if (opened) {
+            say("已打开" + name + "，复制链接后回到这里点「解析」");
+        } else {
+            say("打不开" + name + "，请手动复制链接");
+        }
+    }
+
+    /**
+     * 处理外部进来的 Intent：分享（SEND / SEND_MULTIPLE）、点链接（VIEW）、
+     * 选中文字（PROCESS_TEXT）。onCreate 和 onNewIntent 共用。
+     */
+    private void handleIntent(Intent intent) {
+        if (intent == null) {
+            readClipboard();
+            return;
+        }
+        String action = intent.getAction();
+        if (Intent.ACTION_VIEW.equals(action)) {
+            Uri data = intent.getData();
             if (data != null) {
                 String url = data.toString();
                 input.setText(url);
@@ -163,10 +213,46 @@ public class MainActivity extends Activity {
             } else {
                 readClipboard();
             }
-        } else {
-            readClipboard();
+            return;
         }
-        checkUpdateOnLaunch();
+        if (Intent.ACTION_PROCESS_TEXT.equals(action)) {
+            CharSequence sel = intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT);
+            if (sel != null && !sel.toString().trim().isEmpty()) {
+                String link = extractLink(sel.toString());
+                String text = link != null ? link : sel.toString().trim();
+                input.setText(text);
+                startParse(text);
+            }
+            return;
+        }
+        if (Intent.ACTION_SEND.equals(action) || Intent.ACTION_SEND_MULTIPLE.equals(action)) {
+            String shared = extractSharedText(intent);
+            if (shared != null && !shared.trim().isEmpty()) {
+                String link = extractLink(shared);
+                String text = link != null ? link : shared.trim();
+                input.setText(text);
+                startParse(text);
+            }
+            return;
+        }
+        readClipboard();
+    }
+
+    /** 从分享 Intent 里把文本捞出来：兼容 EXTRA_TEXT 与 EXTRA_TEXT_ARRAY。 */
+    private String extractSharedText(Intent intent) {
+        String s = intent.getStringExtra(Intent.EXTRA_TEXT);
+        if (s != null && !s.trim().isEmpty()) return s;
+        ArrayList<String> arr = intent.getStringArrayListExtra(Intent.EXTRA_TEXT);
+        if (arr != null) {
+            StringBuilder sb = new StringBuilder();
+            for (String x : arr) {
+                if (x == null || x.trim().isEmpty()) continue;
+                if (sb.length() > 0) sb.append('\n');
+                sb.append(x);
+            }
+            if (sb.length() > 0) return sb.toString();
+        }
+        return null;
     }
 
     @Override
@@ -191,24 +277,7 @@ public class MainActivity extends Activity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
-        if (intent == null) return;
-        String action = intent.getAction();
-        if (Intent.ACTION_VIEW.equals(action)) {
-            Uri data = intent.getData();
-            if (data != null) {
-                String url = data.toString();
-                input.setText(url);
-                startParse(url);
-            }
-        } else if (Intent.ACTION_SEND.equals(action)) {
-            String shared = intent.getStringExtra(Intent.EXTRA_TEXT);
-            if (shared != null && !shared.trim().isEmpty()) {
-                String link = extractLink(shared);
-                String text = link != null ? link : shared.trim();
-                input.setText(text);
-                startParse(text);
-            }
-        }
+        handleIntent(intent);
     }
 
     @Override
@@ -492,8 +561,13 @@ public class MainActivity extends Activity {
         progressPanel = ui.panel();
         LinearLayout.LayoutParams pplp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         pplp.topMargin = ui.dp(12);
-        resultBox.addView(progressPanel, pplp);
+        // 放在 resultBox 外面（root 里的独立一层）：下载是后台任务，
+        // 用户可能点「清空」把结果区收起来 —— 进度面板跟着藏掉就等于没有软件内进度了。
         progressPanel.setVisibility(View.GONE);
+        progressHolder = new LinearLayout(this);
+        progressHolder.setOrientation(LinearLayout.VERTICAL);
+        // 插在 resultBox 正下方，这样它就在结果区附近、用户视线内
+        root.addView(progressHolder, root.indexOfChild(resultBox) + 1, pplp);
 
         LinearLayout phead = new LinearLayout(this);
         phead.setOrientation(LinearLayout.HORIZONTAL);
@@ -516,6 +590,10 @@ public class MainActivity extends Activity {
         progressDetail.setMaxLines(2);
         progressPanel.addView(progressDetail);
 
+        // progressPanel 装进 holder，holder 才是 root 上的独立一层
+        progressHolder.addView(progressPanel,
+                new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
         playBtn.setOnClickListener(v -> startPlay());
         galleryBtn.setOnClickListener(v -> openGallery());
         downloadBtn.setOnClickListener(v -> startDownload());
@@ -528,7 +606,8 @@ public class MainActivity extends Activity {
         LinearLayout box = ui.filledCard();
         box.addView(ui.sectionTitle("支持平台"));
 
-        // 平台图标墙：点击只改输入框提示，不塞假链接
+        // 平台图标墙：点击 → 跳到对应平台 App 去复制链接（复制后回到本 App 一键解析）
+        //             长按 → 只改输入框提示，不跳转
         final String[][] platforms = {
                 {"bili", "B站"}, {"douyin", "抖音"}, {"kuaishou", "快手"},
                 {"xhs", "小红书"}, {"weibo", "微博"}, {"twitter", "X"}, {"tiktok", "TikTok"}
@@ -541,10 +620,14 @@ public class MainActivity extends Activity {
             chip.setCompoundDrawablesWithIntrinsicBounds(0, ui.platformIcon(p[0]), 0, 0);
             chip.setCompoundDrawablePadding(ui.dp(4));
             final String hintText = "粘贴" + p[1] + "分享链接，或作品 ID";
-            chip.setOnClickListener(v -> {
+            final String key = p[0];
+            final String name = p[1];
+            chip.setOnClickListener(v -> jumpToPlatform(key, name));
+            chip.setOnLongClickListener(v -> {
                 input.setHint(hintText);
                 input.requestFocus();
-                say("已切换为" + p[1] + "，粘贴链接后点「解析」");
+                say("已切换为" + name + "，粘贴链接后点「解析」");
+                return true;
             });
             iconRow.addView(chip, chipLp());
         }
@@ -751,9 +834,10 @@ public class MainActivity extends Activity {
     // ---------------- 进度 ----------------
 
     private void showProgress(int pct, String stage, String detail) {
-        boolean wasGone = progressPanel.getVisibility() != View.VISIBLE;
+        boolean wasGone = progressHolder.getVisibility() != View.VISIBLE;
+        progressHolder.setVisibility(View.VISIBLE);
         progressPanel.setVisibility(View.VISIBLE);
-        if (wasGone) animateIn(progressPanel);
+        if (wasGone) animateIn(progressHolder);
         progressStage.setText(stage);
         progressPct.setText(pct + "%");
         boolean hasDetail = detail != null && !detail.isEmpty();
@@ -763,6 +847,7 @@ public class MainActivity extends Activity {
     }
 
     private void hideProgress() {
+        progressHolder.setVisibility(View.GONE);
         progressPanel.setVisibility(View.GONE);
         progressStrip.reset();
     }

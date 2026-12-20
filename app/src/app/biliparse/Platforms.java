@@ -57,6 +57,48 @@ public final class Platforms {
         }
     }
 
+    /**
+     * 各平台 App 的包名：用来从本 App 直接跳到对应平台去复制链接。
+     * 找不到（没装）时返回空串，调用方应回退到网页版。
+     */
+    private static final String[][] APP_PACKAGES = {
+            {BILI, "tv.danmaku.bili"},
+            {DOUYIN, "com.ss.android.ugc.aweme"},
+            {KUAISHOU, "com.smile.gifmaker"},
+            {XHS, "com.xingin.xhs"},
+            {WEIBO, "com.sina.weibo"},
+            {TIKTOK, "com.zhiliaoapp.musically"},
+            {TWITTER, "com.twitter.android"},
+            {INSTAGRAM, "com.instagram.android"},
+            {YOUTUBE, "com.google.android.youtube"},
+    };
+
+    /** 该平台 App 的包名；未装则返回空串。 */
+    public static String appPackage(String platform) {
+        if (platform == null) return "";
+        for (String[] row : APP_PACKAGES) {
+            if (row[0].equals(platform)) return row[1];
+        }
+        return "";
+    }
+
+    /** 该平台的官网（App 没装时的兜底跳转目标）。 */
+    public static String appWeb(String platform) {
+        if (platform == null) return "";
+        switch (platform) {
+            case BILI: return "https://www.bilibili.com";
+            case DOUYIN: return "https://www.douyin.com";
+            case KUAISHOU: return "https://www.kuaishou.com";
+            case XHS: return "https://www.xiaohongshu.com";
+            case WEIBO: return "https://m.weibo.cn";
+            case TIKTOK: return "https://www.tiktok.com";
+            case TWITTER: return "https://x.com";
+            case INSTAGRAM: return "https://www.instagram.com";
+            case YOUTUBE: return "https://m.youtube.com";
+            default: return "";
+        }
+    }
+
     /** 从整段文本判断平台；识别不出返回 UNKNOWN（交给聚合接口兜底）。 */
     public static String detect(String text) {
         String s = text == null ? "" : text.toLowerCase(Locale.US);

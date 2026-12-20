@@ -62,6 +62,21 @@ javac -encoding UTF-8 -cp tcls -d tcls TestSig.java && java -cp tcls TestSig .
 
 # 真实产出的清单能不能被 App 验签通过（改完构建脚本后跑这个）
 javac -encoding UTF-8 -cp tcls -d tcls TestRealManifest.java && java -cp tcls TestRealManifest /sdcard/Download/DSH-Go
+
+# 混合媒体（一条推文里既有视频又有图片）：解析后视频和图片都要留住
+# fixture 是从真实接口抓的（api.fxtwitter.com/starcasting9/status/2134235461346574608）
+python3 gen-mixedmedia.py
+javac -encoding UTF-8 -cp "json.jar:$AJ" -d tcls /root/workspace/bili-android/app/src/app/biliparse/model/*.java
+javac -encoding UTF-8 -cp "tcls:json.jar:$AJ" -d tcls MixedMedia.java TestMixedMedia.java
+java -cp "tcls:json.jar:$AJ" TestMixedMedia
+
+# 下载任务表（软件内进度的多任务聚合；回归点：一个任务结束后另一个还在跑）
+javac -encoding UTF-8 -cp "tcls:json.jar:$AJ" -d tcls \
+  /root/workspace/bili-android/app/src/app/biliparse/DownloadTasks.java TestDownloadTasks.java
+java -cp "tcls:json.jar:$AJ" TestDownloadTasks
+
+# 平台跳转映射（首页图标墙点一下跳到对应 App）
+javac -encoding UTF-8 Platforms.java TestPlatformJump.java && java TestPlatformJump
 ```
 
 ## 说明

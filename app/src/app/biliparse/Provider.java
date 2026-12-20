@@ -929,9 +929,8 @@ public abstract class Provider {
                             p.height = (int) num(large, "h");
                         }
                     }
-                    // 混合媒体：推文里既有视频又有图片时，视频占 fileUrl 位，
-                    // 但图片 thumb 也应该追加进 imgs，供 UI 展示多入口。
-                    if (!thumb.isEmpty()) imgs.add(thumb);
+                    // 注意：视频的 thumb 是视频封面（同一张 media_url_https），
+                    // 不能当成独立图片塞进图集 —— 否则会出现「1 张重复图」。
                 } else if (!thumb.isEmpty()) {
                     imgs.add(thumb);
                 }
@@ -955,6 +954,80 @@ public abstract class Provider {
             parse("https://x.com/Interior/status/463440424141459456", api);
             return System.currentTimeMillis() - t;
         }
+    }
+
+    /**
+     * 从一条媒体项里挑视频直链。
+     * fx 系接口的 media.all[].formats 里有多个 mp4 档位（320/480/720 等），
+     * 顶层 url 只是其中一档；这里从 formats 里挑码率最高的 mp4，
+     * 挑不到再退回顶层 url。
+     */
+    static String pickVideo(JSONObject it, String fallback) {
+        JSONArray formats = it.optJSONArray("formats");
+        if (formats != null) {
+            String best = "";
+            long bestBitrate = -1;
+            for (int i = 0; i < formats.length(); i++) {
+                JSONObject f = formats.optJSONObject(i);
+                if (f == null) continue;
+                String ct = str(f, "content_type").toLowerCase(Locale.US);
+                String u = https(str(f, "url"));
+                if (u.isEmpty()) continue;
+                if (!ct.contains("mp4") && !u.contains(".mp4")) continue;
+                long br = num(f, "bitrate");
+                if (br >= bestBitrate) {
+                    bestBitrate = br;
+                    best = u;
+                }
+            }
+            if (!best.isEmpty()) return best;
+        }
+        return fallback == null ? "" : fallback;
+    }
+
+    /**
+     * 解析 fx 系接口（api.fxtwitter.com 等）返回的 tweet.media 结构。
+     * 抽成静态方法是为了能离线单测：混合媒体（视频 + 图片）必须两边都留住。
+     */
+    static void parseFxMedia(JSONObject tweet, Parsed p) {
+        JSONObject media = tweet.optJSONObject("media");
+        String video = "";
+        List<String> imgs = new ArrayList<>();
+        if (media != null) {
+            JSONArray all = media.optJSONArray("all");
+            if (all != null) {
+                for (int i = 0; i < all.length(); i++) {
+                    JSONObject it = all.optJSONObject(i);
+                    if (it == null) continue;
+                    String type = str(it, "type");
+                    String url = https(str(it, "url"));
+                    if ("video".equals(type) || "gif".equals(type)) {
+                        if (video.isEmpty()) {
+                            video = pickVideo(it, url);
+                            p.cover = firstNonEmpty(https(str(it, "thumbnail_url")), p.cover);
+                            p.width = (int) num(it, "width");
+                            p.height = (int) num(it, "height");
+                        }
+                    } else if (!url.isEmpty()) {
+                        imgs.add(url);
+                    }
+                }
+            }
+            if (video.isEmpty() && !imgs.isEmpty()) {
+                p.kind = "images";
+                p.images = imgs;
+                p.cover = imgs.get(0);
+            } else if (!video.isEmpty() && !imgs.isEmpty()) {
+                // 混合媒体：视频 + 图片（实测 fxTwitter 对「视频+图」推文
+                // media.all 会同时返回 photo 和 video 两项）。
+                // 以前图片被收进 imgs 后就再也没赋给 p.images —— 有视频时图片全丢。
+                p.images = imgs;
+                p.mixed = true;
+            }
+            JSONObject a = tweet.optJSONObject("author");
+            if (a != null) p.cover = firstNonEmpty(p.cover, https(str(a, "avatar_url")));
+        }
+        p.fileUrl = video;
     }
 
     /** 推文嵌入接口的 token：((id/1e15)*π) 的 base36 表示，去掉 0 和点号。 */
@@ -1042,77 +1115,53 @@ public abstract class Provider {
                 p.title = oneLine(str(j, "text"));
                 p.author = firstNonEmpty(str(j, "user_name"), str(j, "user_screen_name"));
                 p.cover = https(str(j, "user_profile_image_url"));
-                JSONArray media = j.optJSONArray("media_extended");
-                String video = "";
-                if (media != null) {
-                    List<String> imgs = new ArrayList<>();
-                    for (int i = 0; i < media.length(); i++) {
-                        JSONObject it = media.optJSONObject(i);
-                        if (it == null) continue;
-                        String type = str(it, "type");
-                        String url = https(str(it, "url"));
-                        if ("video".equals(type) || "gif".equals(type)) {
-                            if (video.isEmpty()) {
-                                video = url;
-                                p.cover = firstNonEmpty(https(str(it, "thumbnail_url")), p.cover);
-                                JSONObject size = it.optJSONObject("size");
-                                p.width = (int) num(size, "width");
-                                p.height = (int) num(size, "height");
-                            }
-                        } else if (!url.isEmpty()) {
-                            imgs.add(url);
+            JSONArray media = j.optJSONArray("media_extended");
+            String video = "";
+            List<String> imgs = new ArrayList<>();
+            if (media != null) {
+                for (int i = 0; i < media.length(); i++) {
+                    JSONObject it = media.optJSONObject(i);
+                    if (it == null) continue;
+                    String type = str(it, "type");
+                    String url = https(str(it, "url"));
+                    if ("video".equals(type) || "gif".equals(type)) {
+                        if (video.isEmpty()) {
+                            video = pickVideo(it, url);
+                            p.cover = firstNonEmpty(https(str(it, "thumbnail_url")), p.cover);
+                            JSONObject size = it.optJSONObject("size");
+                            p.width = (int) num(size, "width");
+                            p.height = (int) num(size, "height");
                         }
-                    }
-                    if (video.isEmpty()) {
-                        List<String> all = strings(j.optJSONArray("mediaURLs"));
-                        if (!imgs.isEmpty()) {
-                            p.kind = "images";
-                            p.images = imgs;
-                            p.cover = imgs.get(0);
-                        } else if (!all.isEmpty()) {
-                            p.kind = "images";
-                            p.images = all;
-                            p.cover = all.get(0);
-                        }
+                    } else if (!url.isEmpty()) {
+                        imgs.add(url);
                     }
                 }
-                p.fileUrl = video;
-            } else {
+                if (video.isEmpty()) {
+                    List<String> all = strings(j.optJSONArray("mediaURLs"));
+                    if (!imgs.isEmpty()) {
+                        p.kind = "images";
+                        p.images = imgs;
+                        p.cover = imgs.get(0);
+                    } else if (!all.isEmpty()) {
+                        p.kind = "images";
+                        p.images = all;
+                        p.cover = all.get(0);
+                    }
+                } else if (!imgs.isEmpty()) {
+                    // 混合媒体：一条推文里既有视频又有图片。
+                    // 以前图片被收进 imgs 后就再也没赋给 p.images —— 有视频时图片全丢。
+                    p.images = imgs;
+                    p.mixed = true;
+                }
+            }
+            p.fileUrl = video;
+        } else {
                 JSONObject tweet = j.optJSONObject("tweet");
                 if (tweet == null) throw new Exception("推文不存在或接口异常");
                 p.title = oneLine(str(tweet, "text"));
                 JSONObject a = tweet.optJSONObject("author");
                 if (a != null) p.author = firstNonEmpty(str(a, "name"), str(a, "screen_name"));
-                p.cover = a == null ? "" : https(str(a, "avatar_url"));
-                JSONObject media = tweet.optJSONObject("media");
-                String video = "";
-                if (media != null) {
-                    List<String> imgs = new ArrayList<>();
-                    JSONArray all = media.optJSONArray("all");
-                    if (all != null) {
-                        for (int i = 0; i < all.length(); i++) {
-                            JSONObject it = all.optJSONObject(i);
-                            if (it == null) continue;
-                            String type = str(it, "type");
-                            String url = https(str(it, "url"));
-                            if ("video".equals(type) || "gif".equals(type)) {
-                                if (video.isEmpty()) {
-                                    video = url;
-                                    p.cover = firstNonEmpty(https(str(it, "thumbnail_url")), p.cover);
-                                    p.width = (int) num(it, "width");
-                                    p.height = (int) num(it, "height");
-                                }
-                            } else if (!url.isEmpty()) imgs.add(url);
-                        }
-                    }
-                    if (video.isEmpty() && !imgs.isEmpty()) {
-                        p.kind = "images";
-                        p.images = imgs;
-                        p.cover = imgs.get(0);
-                    }
-                    if (a != null) p.cover = firstNonEmpty(p.cover, https(str(a, "avatar_url")));
-                }
-                p.fileUrl = video;
+                parseFxMedia(tweet, p);
             }
             if (p.fileUrl.isEmpty() && p.images.isEmpty()) throw new Exception("这条推文没有可下载的媒体");
             return p;

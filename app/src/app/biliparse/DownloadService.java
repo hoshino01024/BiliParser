@@ -33,11 +33,33 @@ public class DownloadService extends Service {
     /** 进度通知最小间隔：太密会白白吃掉 Binder IPC（原来 80ms 一次 = 12.5 次/秒）。 */
     private static final long NOTIFY_MIN_INTERVAL_MS = 350;
 
-    /** 供 MainActivity 轮询的软件内进度。 */
-    public static volatile boolean running = false;
-    public static volatile int pct = 0;
-    public static volatile String stage = "";
-    public static volatile String detail = "";
+    /**
+     * 供 MainActivity 轮询的软件内进度。
+     *
+     * 刻意用「任务表 + 聚合」而不是单个 boolean：
+     * 一次保存可能同时跑多个任务（混合媒体 = 视频 + 图片），
+     * 用单个 boolean 时，第一个任务结束就把 running 置 false，
+     * 软件内进度条会提前消失，剩下的任务还在下但界面显示「已完成」。
+     */
+    private static final DownloadTasks TASKS = new DownloadTasks();
+
+    /** 还有任务在跑吗（供 MainActivity 轮询用）。 */
+    public static boolean isRunning() {
+        return TASKS.isRunning();
+    }
+
+    /** 所有任务的聚合进度：百分比取平均，阶段取第一个未完成任务的。 */
+    public static int aggregatedPct() {
+        return TASKS.pct();
+    }
+
+    public static String aggregatedStage() {
+        return TASKS.stage();
+    }
+
+    public static String aggregatedDetail() {
+        return TASKS.detail();
+    }
 
     private ExecutorService pool;
     /** 上一次真正发系统通知的时间；百分比没变也不重复发。 */
@@ -48,7 +70,9 @@ public class DownloadService extends Service {
     public void onCreate() {
         super.onCreate();
         channel();
-        pool = Executors.newSingleThreadExecutor();
+        // 多任务并行：一次保存可能同时要下视频和图片，
+        // 单线程池会让第二个任务干等第一个下完才开跑。
+        pool = Executors.newFixedThreadPool(3);
     }
 
     @Override
@@ -56,11 +80,20 @@ public class DownloadService extends Service {
         if (intent == null) return START_NOT_STICKY;
         final String json = intent.getStringExtra(EXTRA_JSON);
         if (json != null) {
-            pool.execute(() -> run(json, startId));
+            // 任务表在主线程同步登记：MainActivity 的轮询随时可能来问，
+            // 如果等到工作线程里才登记，会有一个窗口期看到「没有任务」→ 进度条闪一下就没。
+            final long taskId = TASKS.add();
+            pool.execute(() -> run(json, taskId));
         } else {
             stopSelf(startId);
         }
         return START_NOT_STICKY;
+    }
+
+    /** 任务结束：从表里摘掉；表空了就停服务（否则前台服务会一直占着通知栏）。 */
+    private void finishTask(long taskId) {
+        TASKS.remove(taskId);
+        if (!TASKS.isRunning()) stopSelf();
     }
 
     @Override
@@ -74,9 +107,9 @@ public class DownloadService extends Service {
         return null;
     }
 
-    private void run(String json, final int startId) {
-        running = true;
+    private void run(String json, final long taskId) {
         try {
+            TASKS.update(taskId, 0, "准备中…", "");
             notifyStart("准备中…");
             JSONObject o = new JSONObject(json);
             String kind = o.optString("kind", "video");
@@ -94,6 +127,8 @@ public class DownloadService extends Service {
                 for (int i = 0; i < total; i++) {
                     String url = images.optString(i, "");
                     if (url.isEmpty()) continue;
+                    TASKS.update(taskId, i * 100 / Math.max(1, total),
+                            "保存图片 " + (i + 1) + "/" + total, "");
                     notifyProgress(i * 100 / Math.max(1, total),
                             "保存图片 " + (i + 1) + "/" + total, "");
                     try {
@@ -103,7 +138,7 @@ public class DownloadService extends Service {
                     }
                 }
                 notifyDone(ok + "/" + total + " 张已保存");
-                stopSelf(startId);
+                TASKS.update(taskId, 100, "完成", "");
                 return;
             }
 
@@ -112,18 +147,17 @@ public class DownloadService extends Service {
                 Stream st = pickStream(data);
                 if (st == null || st.videoUrl == null || st.videoUrl.isEmpty()) {
                     notifyDone("没拿到播放地址");
-                    stopSelf(startId);
                     return;
                 }
                 Downloader.Progress cb = (pct, stage, detail) ->
-                        notifyProgress(pct, stage, detail);
+                        onTaskProgress(taskId, pct, stage, detail);
                 new Downloader().run(this, st, title, cb);
             } else if (!fileUrl.isEmpty()) {
                 // 抖音 / 微博这类直链几小时就过期：下载前用原始分享链接重新解析一次拿新直链
                 String fresh = refreshLink(srcUrl);
                 if (!fresh.isEmpty()) fileUrl = fresh;
                 Downloader.Progress cb = (pct, stage, detail) ->
-                        notifyProgress(pct, stage, detail);
+                        onTaskProgress(taskId, pct, stage, detail);
                 Downloader.runSingle(this, fileUrl, title, cb);
             } else {
                 notifyDone("没有可下载的内容");
@@ -132,9 +166,21 @@ public class DownloadService extends Service {
         } catch (Throwable e) {
             notifyFail(describeError(e));
         } finally {
-            running = false;
-            stopSelf(startId);
+            TASKS.update(taskId, 100, "完成", "");
+            // 留一小会儿再摘掉：MainActivity 的轮询周期是 250ms，
+            // 立刻摘掉的话界面看不到 100% 就消失，用户以为没下完。
+            try {
+                Thread.sleep(600);
+            } catch (InterruptedException ignored) {
+            }
+            finishTask(taskId);
         }
+    }
+
+    /** 某个任务进度更新：同时写进任务表（软件内进度）和系统通知栏。 */
+    private void onTaskProgress(long taskId, int pct, String stage, String detail) {
+        TASKS.update(taskId, pct, stage, detail);
+        notifyProgress(pct, stage, detail);
     }
 
     /**
@@ -233,9 +279,7 @@ public class DownloadService extends Service {
     }
 
     private void notifyProgress(int pct, String stage, String detail) {
-        DownloadService.pct = pct;
-        DownloadService.stage = stage;
-        DownloadService.detail = detail == null ? "" : detail;
+        // 任务表由 onTaskProgress 负责更新；这里只发系统通知。
         // 进度回调很密（原来 80ms 一次）：百分比没变不发、且最多 350ms 一次，
         // 省掉大量无意义的 Binder IPC（12.5 次/秒 → 不到 3 次/秒）。
         long now = android.os.SystemClock.elapsedRealtime();
