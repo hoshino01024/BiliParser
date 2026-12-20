@@ -561,9 +561,14 @@ public class Downloader {
     }
 
     private static String safeName(String s) {
-        String t = s == null ? "bilibili" : s;
+        String t = s == null ? "" : s;
         t = t.replaceAll("[\\\\/:*?\"<>|\\r\\n]", "_");
+        t = t.trim();
+        // 前导点会生成隐藏文件，纯 "." / ".." 还会被 SAF 当特殊名拒掉
+        t = t.replaceAll("^[.]+", "");
         if (t.length() > 80) t = t.substring(0, 80);
-        return t;
+        t = t.trim();
+        // 清洗完可能是空串（原名全是非法字符/点/空白）→ 兜底，免得生成 ".mp4" 这种隐藏文件
+        return t.isEmpty() ? "bilibili" : t;
     }
 }

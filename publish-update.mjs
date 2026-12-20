@@ -198,15 +198,12 @@ if (rel.status === 404) {
 }
 
 const release = rel.json;
-const apkUrl = release.upload_url.replace("{?name,label}", "?name=BiliParser.apk");
+// 资产名带 versionCode：同名资产上传会 422，用新名字就不用「先删旧再上传」——
+// 旧资产必须留到新包验证通过、指针切换成功之后才删，
+// 否则上传中途失败时，清单指向的资产已经没了（用户全拿 404）。
+const assetName = `BiliParser-v${manifest.versionCode}.apk`;
+const apkUrl = release.upload_url.replace("{?name,label}", `?name=${assetName}`);
 
-// 2) 上传 APK（重复上传同名会 422，先删旧资产）
-for (const asset of release.assets || []) {
-  if (asset.name === "BiliParser.apk") {
-    await gh(`${API}/repos/${REPO}/releases/assets/${asset.id}`, { method: "DELETE" });
-    console.log("已删除旧资产", asset.id);
-  }
-}
 const apk = fs.readFileSync(apkPath);
 let assetJson = null;
 for (let attempt = 1; attempt <= 4 && !assetJson; attempt++) {
@@ -214,8 +211,9 @@ for (let attempt = 1; attempt <= 4 && !assetJson; attempt++) {
   const now = await gh(`${API}/repos/${REPO}/releases/${release.id}/assets`);
   if (now.status === 200 && Array.isArray(now.json)) {
     for (const a of now.json) {
-      if (a.name === "BiliParser.apk") {
+      if (a.name === assetName) {
         await gh(`${API}/repos/${REPO}/releases/assets/${a.id}`, { method: "DELETE" });
+        console.log("已删除旧资产", a.name);
       }
     }
   }
@@ -246,6 +244,20 @@ if (!assetJson) {
 }
 console.log("APK 已上传", assetJson.browser_download_url);
 
+// 2b) 切指针之前先验证新资产：匿名下载 + sha256 比对。
+//     清单一旦切过去所有用户就来下这个包；下错了只能靠再发一版救。
+try {
+  const { buf } = await fetchBytes(assetJson.browser_download_url, 2);
+  const remoteSha = createHash("sha256").update(buf).digest("hex");
+  if (remoteSha !== manifest.sha256) {
+    throw new Error(`sha256 不一致：远端 ${remoteSha} / 本地 ${manifest.sha256}`);
+  }
+  console.log("新资产匿名下载校验通过（" + buf.length + " 字节）");
+} catch (e) {
+  console.error("上传的 APK 验证失败，不切换更新指针：", e.message);
+  process.exit(1);
+}
+
 // 3) 回写 update.json（清单里的 apkUrl 指向刚上传的资产）
 manifest.apkUrl = assetJson.browser_download_url;
 // 签名后再写：App 用内置公钥验签，sha256 与文件同源不足以证明清单是我们发的
@@ -253,6 +265,8 @@ const contentText = signManifestText(manifest);
 fs.writeFileSync(manifestPath, contentText);
 const contentPath = `${API}/repos/${REPO}/contents/update.json`;
 const cur = await gh(`${contentPath}?ref=${branchName}`);
+// 旧清单留一份 base64：指针切过去后回读校验失败要能原样写回去
+const oldManifestB64 = cur.status === 200 && cur.json && cur.json.content ? cur.json.content : null;
 const message = `release: BiliParser ${manifest.versionName} (${manifest.versionCode})`;
 const base = {
   message,
@@ -283,6 +297,43 @@ if (put.status >= 300) {
   }
 }
 console.log("update.json 已更新到", `${REPO}@${branchName}`);
+
+// 3b) 指针切过去后立刻回读校验（走 contents API，不吃 raw 的 CDN 缓存）；
+//     对不上就把旧清单写回去，别让更新源停在坏状态。
+try {
+  const rb = await gh(`${contentPath}?ref=${branchName}`);
+  if (rb.status !== 200) throw new Error("回读 HTTP " + rb.status);
+  const remote = JSON.parse(Buffer.from(rb.json.content, "base64").toString("utf8"));
+  if (remote.versionCode !== manifest.versionCode || remote.sha256 !== manifest.sha256) {
+    throw new Error(`回读不一致 versionCode=${remote.versionCode} sha256=${String(remote.sha256 || "").slice(0, 12)}`);
+  }
+  console.log("update.json 回读校验通过");
+} catch (e) {
+  console.error("update.json 回读校验失败，回滚旧清单：", e.message);
+  if (oldManifestB64) {
+    const sha = put.json && put.json.content && put.json.content.sha;
+    const body = { message: "rollback: update.json 回读校验失败", content: oldManifestB64 };
+    if (sha) body.sha = sha;
+    const rr = await gh(contentPath, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...body, branch: branchName }),
+    });
+    console.log(rr.status < 300 ? "旧清单已写回" : `旧清单写回失败 HTTP ${rr.status}`);
+  } else {
+    console.log("远端原本没有 update.json，无可回滚");
+  }
+  process.exit(1);
+}
+
+// 3c) 指针验证通过、回滚窗口关闭后，才清掉本 Release 里的旧 APK 资产。
+//     早删的话：上传失败或验证失败时，旧清单指向的资产已经没了（用户全拿 404）。
+for (const asset of release.assets || []) {
+  if (asset.name !== assetName && /^BiliParser.*\.apk$/.test(asset.name)) {
+    await gh(`${API}/repos/${REPO}/releases/assets/${asset.id}`, { method: "DELETE" });
+    console.log("已删除旧资产", asset.name);
+  }
+}
 const publicSource = `https://raw.githubusercontent.com/${REPO}/${branchName}/update.json`;
 console.log("App 更新源：", publicSource);
 
@@ -325,8 +376,68 @@ if (fs.existsSync(coreJsonPath)) {
     const coreText = signManifestText(cj);
     fs.writeFileSync(coreJsonPath, coreText);
     await putRepoFile(dexName, dex, `core: ${dexName}`);
-    await putRepoFile("core.json", Buffer.from(coreText, "utf8"),
-        `core: manifest v${cj.coreVersion}`);
+
+    // dex 先验证再切清单指针：清单切过去后所有旧版本 App 就会来下这个 dex
+    try {
+      const { buf } = await fetchBytes(cj.url, 2);
+      const remoteSha = createHash("sha256").update(buf).digest("hex");
+      if (remoteSha !== cj.sha256) {
+        throw new Error(`sha256 不一致：远端 ${remoteSha} / 本地 ${cj.sha256}`);
+      }
+      console.log("内核 dex 匿名下载校验通过（" + buf.length + " 字节）");
+    } catch (e) {
+      console.error("内核 dex 验证失败，不切换 core.json 指针：", e.message);
+      process.exit(1);
+    }
+
+    // 切指针：先存旧清单，回读校验不过就写回去
+    const cp = `${API}/repos/${REPO}/contents/core.json`;
+    const ccur = await gh(`${cp}?ref=${branchName}`);
+    const oldCoreB64 = ccur.status === 200 && ccur.json && ccur.json.content ? ccur.json.content : null;
+    const cbody = {
+      message: `core: manifest v${cj.coreVersion}`,
+      content: Buffer.from(coreText, "utf8").toString("base64"),
+    };
+    if (ccur.status === 200 && ccur.json && ccur.json.sha) cbody.sha = ccur.json.sha;
+    let cput = await gh(cp, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...cbody, branch: branchName }),
+    });
+    if (cput.status >= 300) cput = await gh(cp, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(cbody),
+    });
+    if (cput.status >= 300) {
+      // 清单没切过去 = 旧状态完整（dex 多了一个文件但无害），直接失败即可
+      console.error("写 core.json 失败", cput.status, errBrief(cput.text));
+      process.exit(1);
+    }
+    try {
+      const rb = await gh(`${cp}?ref=${branchName}`);
+      if (rb.status !== 200) throw new Error("回读 HTTP " + rb.status);
+      const remote = JSON.parse(Buffer.from(rb.json.content, "base64").toString("utf8"));
+      if (remote.coreVersion !== cj.coreVersion || remote.sha256 !== cj.sha256) {
+        throw new Error(`回读不一致 coreVersion=${remote.coreVersion} sha256=${String(remote.sha256 || "").slice(0, 12)}`);
+      }
+      console.log("core.json 回读校验通过");
+    } catch (e) {
+      console.error("core.json 回读校验失败，回滚旧清单：", e.message);
+      if (oldCoreB64) {
+        const sha = cput.json && cput.json.content && cput.json.content.sha;
+        const body = { message: "rollback: core.json 回读校验失败", content: oldCoreB64 };
+        if (sha) body.sha = sha;
+        const rr = await gh(cp, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ...body, branch: branchName }),
+        });
+        console.log(rr.status < 300 ? "旧 core.json 已写回" : `旧 core.json 写回失败 HTTP ${rr.status}`);
+      }
+      process.exit(1);
+    }
+
     coreLocal = cj;
     console.log(`解析内核已发布 v${cj.coreVersion}（${dexName}，${dex.length} 字节）`);
   }

@@ -58,18 +58,28 @@ function makeServer(state) {
 
     // 资产上传 / 下载（不在 /repos 下）
     if (p === "/upload" && req.method === "POST") {
-      state.apkBytes = Buffer.from(body);
-      const base = `http://127.0.0.1:${state.port}/dl/BiliParser.apk`;
+      const name = url.searchParams.get("name") || "BiliParser.apk";
+      // 同名资产重复上传要 422（GitHub 真实行为），逼发布脚本先删再传
+      if ((state.release.assets || []).some((a) => a.name === name)) {
+        return send(422, { message: "already_exists" });
+      }
+      const bytes = Buffer.from(body);
+      state.apkByName[name] = bytes;
       const asset = {
         id: state.assetId++,
-        name: "BiliParser.apk",
-        size: state.apkBytes.length,
-        browser_download_url: `${base}?c=${state.assetId}`,
+        name,
+        size: bytes.length,
+        browser_download_url: `http://127.0.0.1:${state.port}/dl/${name}?c=${state.assetId}`,
       };
-      state.release.assets = [asset];
+      state.release.assets.push(asset);
       return send(201, asset);
     }
-    if (p === "/dl/BiliParser.apk" && req.method === "GET") return send(200, null, state.apkBytes);
+    const dlMatch = p.match(/^\/dl\/(.+)$/);
+    if (dlMatch && req.method === "GET") {
+      const bytes = state.apkByName[dlMatch[1]];
+      if (!bytes) return send(404, null, Buffer.from("404: Not Found"));
+      return send(200, null, bytes);
+    }
 
     const repoMatch = p.match(/^\/repos\/([^/]+)\/([^/]+)(\/.*)?$/);
     if (!repoMatch) return send(404, { message: "Not Found" });
@@ -165,7 +175,7 @@ async function scenario(title, opts) {
     branch: opts.repoExists ? opts.defaultBranch || "main" : null,
     files: {},
     release: null,
-    apkBytes: null,
+    apkByName: {},
     assetId: 1,
   };
   const server = makeServer(state);
@@ -207,7 +217,7 @@ async function scenario(title, opts) {
   else {
     if (remote.versionCode !== localManifest.versionCode) problems.push("versionCode 不对：" + remote.versionCode);
     if (remote.versionName !== localManifest.versionName) problems.push("versionName 不对：" + remote.versionName);
-    if (!/\/dl\/BiliParser\.apk/.test(remote.apkUrl)) problems.push("apkUrl 不是资产地址");
+    if (!/\/dl\/BiliParser(-v\d+)?\.apk/.test(remote.apkUrl)) problems.push("apkUrl 不是资产地址");
     // 清单必须带签名：App 端用内置公钥验签，没签名会被直接拒绝更新
     if (!remote.sig) problems.push("远端 update.json 没有签名（App 会拒绝）");
   }

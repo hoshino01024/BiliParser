@@ -1,0 +1,11 @@
+# 生成物：跑测试时按 README 的命令重新生成，不入库（入库会和源码漂移）
+*.class
+tcls/
+Platforms.java
+MarkFailed.java
+FmtSpeed.java
+SafeName.java
+# 陈旧残留与临时编译目录
+archive/
+app/
+out/

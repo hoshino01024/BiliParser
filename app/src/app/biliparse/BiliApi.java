@@ -414,6 +414,38 @@ public class BiliApi {
                 if (v != null && v.optInt("id", 0) == qn) { chosen = v; break; }
             }
         }
+        if (chosen == null) {
+            // 请求的清晰度没有（典型场景：1080P+ 要登录，playurl 只给了低档）。
+            // 不能直接拿 videos[0] —— 那通常是最低档，界面却还显示着用户选的清晰度。
+            // 取「不超过请求值的最高档」（B 站播放器同款策略），实在没有就取高于请求的最低档。
+            int bestBelow = -1, bestAbove = Integer.MAX_VALUE;
+            for (int i = 0; i < videos.length(); i++) {
+                JSONObject v = videos.optJSONObject(i);
+                if (v == null) continue;
+                int id = v.optInt("id", 0);
+                if (id <= qn && id > bestBelow) bestBelow = id;
+                if (id > qn && id < bestAbove) bestAbove = id;
+            }
+            int target = bestBelow > 0 ? bestBelow
+                    : (bestAbove != Integer.MAX_VALUE ? bestAbove : -1);
+            if (target > 0) {
+                // 同一档优先 avc（解码兼容性最好）
+                for (int i = 0; i < videos.length(); i++) {
+                    JSONObject v = videos.optJSONObject(i);
+                    if (v != null && v.optInt("id", 0) == target
+                            && Net.s(v, "codecs").toLowerCase(Locale.US).startsWith("avc")) {
+                        chosen = v;
+                        break;
+                    }
+                }
+                if (chosen == null) {
+                    for (int i = 0; i < videos.length(); i++) {
+                        JSONObject v = videos.optJSONObject(i);
+                        if (v != null && v.optInt("id", 0) == target) { chosen = v; break; }
+                    }
+                }
+            }
+        }
         if (chosen == null) chosen = videos.optJSONObject(0);
         if (chosen == null) throw new ApiException("没有找到可用的视频流");
 
