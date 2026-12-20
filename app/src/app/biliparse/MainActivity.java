@@ -48,7 +48,14 @@ import java.util.concurrent.Executors;
 
 public class MainActivity extends Activity {
 
-    private final ExecutorService pool = Executors.newSingleThreadExecutor();
+    /** 封面解码要跑网络，别和解析/取流抢同一个队列 —— 否则用户点「播放」会被上一条封面堵住。 */
+    private final ExecutorService netPool = Executors.newFixedThreadPool(3);
+    /**
+     * 解析专用线程池。用可伸缩的而不是单线程：HTTP 读超时是不可中断的，
+     * 单线程池里卡住一条解析会连带把下一次解析堵在队列里 —— 用户点了「取消」
+     * 也只能等它自己超时。用可伸缩池则取消后新解析可以立刻另起一条。
+     */
+    private final ExecutorService pool = Executors.newCachedThreadPool();
     /** 更新检查单独一个线程，别和解析/下载抢排队。 */
     private final ExecutorService updatePool = Executors.newSingleThreadExecutor();
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -56,8 +63,23 @@ public class MainActivity extends Activity {
     private Ui ui;
 
     private EditText input;
+    /**
+     * 封面位图缓存。必须重写 sizeOf 按字节计，否则 LruCache 默认每项算 1，
+     * 4MB 的上限会变成「419 万条」，竖封面 8MB/张也永远不淘汰，直接把堆撑爆。
+     */
     private final android.util.LruCache<String, Bitmap> coverCache =
-            new android.util.LruCache<String, Bitmap>(4 * 1024 * 1024);
+            new android.util.LruCache<String, Bitmap>(coverCacheKb()) {
+                @Override
+                protected int sizeOf(String key, Bitmap value) {
+                    return Math.max(1, value.getByteCount() / 1024);
+                }
+            };
+
+    /** 缓存上限取可用堆的 1/16：既够放几张封面，又不会在低配机上抢内存。 */
+    private static int coverCacheKb() {
+        int kb = (int) (Runtime.getRuntime().maxMemory() / 1024 / 16);
+        return Math.max(2048, Math.min(kb, 32 * 1024));
+    }
     private String lastLink = "";
     private TextView hint;
     private LinearLayout resultBox;
@@ -80,6 +102,12 @@ public class MainActivity extends Activity {
     private Button playBtn;
     private Button downloadBtn;
     private Button parseBtn;
+    /** 骨架屏上的「取消解析」按钮；解析中才显示。 */
+    private Button cancelParseBtn;
+    /** 当前解析任务；取消时靠它打断。 */
+    private java.util.concurrent.Future<?> parseFuture;
+    /** 解析代次：取消或重开后自增，晚到的旧结果直接丢弃。 */
+    private int parseGen;
 
     /** 后台下载时，软件内进度轮询（读 DownloadService 的静态进度）。 */
     private final Runnable pollDownload = new Runnable() {
@@ -154,6 +182,7 @@ public class MainActivity extends Activity {
         for (android.animation.ObjectAnimator a : skAnims) a.cancel();
         skAnims.clear();
         pool.shutdownNow();
+        netPool.shutdownNow();
         updatePool.shutdownNow();
         super.onDestroy();
     }
@@ -190,7 +219,7 @@ public class MainActivity extends Activity {
         // 顶栏：更新（左） + 设置（右）
         LinearLayout bar = ui.topBar("视频解析");
         FrameLayout updateWrap = new FrameLayout(this);
-        updateWrap.addView(ui.iconButton(R.drawable.ic_update, this::openUpdate),
+        updateWrap.addView(ui.iconButton(R.drawable.ic_update, "检查更新", this::openUpdate),
                 new FrameLayout.LayoutParams(ui.dp(48), ui.dp(48)));
         updateDot = new View(this);
         updateDot.setBackground(ui.round(ui.danger, 4));
@@ -201,7 +230,7 @@ public class MainActivity extends Activity {
         updateDot.setVisibility(View.GONE);
         updateWrap.addView(updateDot, udlp);
         bar.addView(updateWrap, new LinearLayout.LayoutParams(ui.dp(48), ui.dp(48)));
-        bar.addView(ui.iconButton(R.drawable.ic_settings,
+        bar.addView(ui.iconButton(R.drawable.ic_settings, "设置",
                 () -> startActivity(new android.content.Intent(this, SettingsActivity.class))));
         root.addView(bar);
 
@@ -300,6 +329,18 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ui.dp(178)));
         skeletonBox.addView(skelRow(0.78f, 16));
         skeletonBox.addView(skelRow(0.45f, 12));
+
+        // 骨架屏底部放一个「取消解析」：接口全部超时最坏能等一分多钟，
+        // 没有取消键用户只能干看着。
+        cancelParseBtn = new Button(this);
+        cancelParseBtn.setText("取消解析");
+        ui.styleButton(cancelParseBtn, false);
+        cancelParseBtn.setOnClickListener(v -> cancelParse());
+        LinearLayout.LayoutParams cblp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ui.dp(38));
+        cblp.topMargin = ui.dp(14);
+        skeletonBox.addView(cancelParseBtn, cblp);
+
         skeletonBox.setVisibility(View.GONE);
 
         // 沉浸式头图：封面 + 底部渐变遮罩 + 叠在封面上的标题/作者/平台徽章
@@ -623,6 +664,27 @@ public class MainActivity extends Activity {
         if (link != null) input.setText(link);
     }
 
+    /**
+     * 有没有可用网络。manifest 里已经声明了 ACCESS_NETWORK_STATE，
+     * 但之前全项目没用过 —— 这里补上：离线时直接告诉用户，
+     * 省得干等一串接口超时。
+     */
+    private boolean online() {
+        try {
+            android.content.Context ctx = getApplicationContext();
+            android.net.ConnectivityManager cm =
+                    (android.net.ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return true; // 拿不到状态就别拦用户
+            android.net.Network n = cm.getActiveNetwork();
+            if (n == null) return false;
+            android.net.NetworkCapabilities cap = cm.getNetworkCapabilities(n);
+            if (cap == null) return false;
+            return cap.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET);
+        } catch (Throwable t) {
+            return true;
+        }
+    }
+
     private void pasteFromClipboard() {
         String s = clipText();
         if (s.isEmpty()) {
@@ -684,6 +746,10 @@ public class MainActivity extends Activity {
             say("请先粘贴链接");
             return;
         }
+        if (!online()) {
+            say("没有网络连接");
+            return;
+        }
         hideProgress();
         busy = true;
         lockUi(true);
@@ -691,13 +757,18 @@ public class MainActivity extends Activity {
         showSkeleton(true);
         if (homeBox != null) homeBox.setVisibility(View.GONE);
         final Prefs prefs = new Prefs(this);
-        pool.execute(() -> {
+        final int gen = ++parseGen;
+        parseFuture = pool.submit(() -> {
             try {
                 final Parsed r = Engine.parseAuto(text, prefs);
-                main.post(() -> applyParsed(r));
-            } catch (Exception e) {
-                String msg = Net.describe(e);
                 main.post(() -> {
+                    if (gen != parseGen) return; // 已被取消，别再改界面
+                    applyParsed(r);
+                });
+            } catch (Exception e) {
+                final String msg = Net.describe(e);
+                main.post(() -> {
+                    if (gen != parseGen) return;
                     showSkeleton(false);
                     if (homeBox != null) homeBox.setVisibility(View.VISIBLE);
                     say(msg);
@@ -707,6 +778,25 @@ public class MainActivity extends Activity {
                 });
             }
         });
+    }
+
+    /** 用户主动取消：打断正在跑的任务，晚到的结果按代次丢弃。 */
+    private void cancelParse() {
+        parseGen++;
+        java.util.concurrent.Future<?> f = parseFuture;
+        parseFuture = null;
+        if (f != null) {
+            try {
+                f.cancel(true);
+            } catch (Throwable ignored) {
+            }
+        }
+        busy = false;
+        showSkeleton(false);
+        if (homeBox != null) homeBox.setVisibility(View.VISIBLE);
+        setButtonsEnabled(true);
+        lockUi(false);
+        say("已取消解析");
     }
 
     /** 用「·」连接若干片段，空列表返回空串。 */
@@ -974,7 +1064,7 @@ public class MainActivity extends Activity {
         final String bv = current.bvid;
         final long fcid = current.cid;
         final int fqn = qn;
-        pool.execute(() -> {
+        netPool.execute(() -> {
             try {
                 JSONObject data = Engine.getPlayUrl(bv, fcid, fqn);
                 String url = null;
@@ -1011,7 +1101,7 @@ public class MainActivity extends Activity {
         say("下载封面…");
         final String url = currentPic;
         final String name = (currentTitle.isEmpty() ? "bilibili" : currentTitle) + "_封面";
-        pool.execute(() -> {
+        netPool.execute(() -> {
             try {
                 Downloader.saveImage(this, url, name);
                 main.post(() -> {
@@ -1048,7 +1138,7 @@ public class MainActivity extends Activity {
             return;
         }
         final int gen = ++coverGen;
-        pool.execute(() -> {
+        netPool.execute(() -> {
             Bitmap bmp = fetchBitmap(url);
             if (bmp != null) {
                 coverCache.put(url, bmp);
@@ -1193,7 +1283,7 @@ public class MainActivity extends Activity {
         final String bv = current.bvid;
         final long fcid = current.cid;
         final int fqn = qn;
-        pool.execute(() -> {
+        netPool.execute(() -> {
             try {
                 JSONObject data = Engine.getPlayUrl(bv, fcid, fqn);
                 Stream stream = resolveStream(data);
@@ -1251,6 +1341,10 @@ public class MainActivity extends Activity {
             o.put("bvid", r.bvid == null ? "" : r.bvid);
             o.put("cid", r.cid);
             o.put("qn", qn);
+            // 带上原始分享链接：抖音/微博的直链几小时就过期，
+            // 下载前拿它重新解析一次才能拿到有效地址。
+            o.put("srcUrl", lastLink == null ? "" : lastLink);
+            o.put("platform", r.platform == null ? "" : r.platform);
             org.json.JSONArray imgs = new org.json.JSONArray();
             if (r.images != null) {
                 for (String u : r.images) imgs.put(u);

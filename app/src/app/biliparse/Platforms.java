@@ -28,7 +28,10 @@ public final class Platforms {
     };
 
     // 预编译正则：这些方法在解析路径上被高频调用，避免每次 Pattern.compile
-    private static final Pattern LINK = Pattern.compile("https?://[^\\s，。、\"'）)]+");
+    // 链接末尾的标点要一起排掉：中文分享文案里的「。！？」和半角标点都不属于 URL，
+    // 漏排会让 "https://…/！" 把感叹号一起带进请求，接口直接 400。
+    private static final Pattern LINK = Pattern.compile(
+            "https?://[^\\s，。、；：！？\"'（）()【】《》「」『』…—～·]+");
     private static final Pattern BV = Pattern.compile("\\bBV[0-9A-Za-z]{10}\\b", Pattern.CASE_INSENSITIVE);
     private static final Pattern BV_LOOSE = Pattern.compile("(?s).*\\bbv[0-9a-z]{10}\\b.*");
     private static final Pattern BARE19 = Pattern.compile("\\d{19}");
@@ -80,13 +83,36 @@ public final class Platforms {
         String s = text == null ? "" : text;
         Matcher m = LINK.matcher(s);
         while (m.find()) {
-            String u = m.group();
+            String u = trimTail(m.group());
             // 排除纯图片/头像之类明显不是作品的链接
+            if (u.isEmpty()) continue;
             if (IMAGE_EXT.matcher(u).matches()) continue;
             return u;
         }
         Matcher bv = BV.matcher(s);
         if (bv.find()) return "https://www.bilibili.com/video/BV" + bv.group().substring(2);
         return null;
+    }
+
+    /**
+     * 砍掉链接末尾的标点。分享文案里 URL 后面常跟着「。」「！」「，」，
+     * 正则已经排掉一部分，剩下的（半角 . , ! ? 等）在这里统一处理，
+     * 免得 "https://x.com/a." 这种把句号带进请求。
+     */
+    private static String trimTail(String u) {
+        int end = u.length();
+        while (end > 0) {
+            char c = u.charAt(end - 1);
+            if (c == '.' || c == ',' || c == '!' || c == '?' || c == ';' || c == ':'
+                    || c == ')' || c == ']' || c == '}' || c == '>' || c == '"' || c == '\''
+                    || c == '、' || c == '，' || c == '。' || c == '；' || c == '：'
+                    || c == '！' || c == '？' || c == '）' || c == '」' || c == '』'
+                    || c == '》' || c == '】') {
+                end--;
+                continue;
+            }
+            break;
+        }
+        return u.substring(0, end);
     }
 }

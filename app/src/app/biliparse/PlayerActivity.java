@@ -589,6 +589,8 @@ public class PlayerActivity extends Activity {
 
         texture.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
             @Override public void onSurfaceTextureAvailable(SurfaceTexture st, int w, int h) {
+                // 极端情况下 Texture 重建会再调一次，先把旧的 release 掉，别泄漏 native 对象
+                if (surface != null) releaseSurface();
                 surface = new Surface(st);
                 if (video != null) {
                     try {
@@ -602,19 +604,31 @@ public class PlayerActivity extends Activity {
                 applyScale();
             }
             @Override public boolean onSurfaceTextureDestroyed(SurfaceTexture st) {
-                surface = null;
-                // 暂停状态下也别让播放器握着已销毁的 Surface
+                // 先让 MediaPlayer 松手，再 release Surface；只置 null 不 release 会一直泄漏 native 对象
+                // （表现是反复进出播放器后黑屏）
                 if (video != null) {
                     try {
                         video.setSurface(null);
                     } catch (Throwable ignored) {
                     }
                 }
+                releaseSurface();
                 return true;
             }
             @Override public void onSurfaceTextureUpdated(SurfaceTexture st) {
             }
         });
+    }
+
+    /** 释放 native Surface。 */
+    private void releaseSurface() {
+        Surface s = surface;
+        surface = null;
+        if (s == null) return;
+        try {
+            s.release();
+        } catch (Throwable ignored) {
+        }
     }
 
     private void maybeStart() {
@@ -897,6 +911,8 @@ public class PlayerActivity extends Activity {
         }
         video = null;
         releaseAudio();
+        // Surface 是 native 对象，不 release 会一直泄漏（反复进出播放器后黑屏）
+        releaseSurface();
         super.onDestroy();
     }
 

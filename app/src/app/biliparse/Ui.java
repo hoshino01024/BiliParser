@@ -443,6 +443,14 @@ public class Ui {
     }
 
     public ImageView iconButton(int iconRes, Runnable action) {
+        return iconButton(iconRes, null, action);
+    }
+
+    /**
+     * 纯图标按钮。必须给 contentDescription —— 否则读屏软件只会念「未标记」，
+     * 用户根本不知道这个图标是干什么的。desc 传 null 时按「操作」兜底。
+     */
+    public ImageView iconButton(int iconRes, String desc, Runnable action) {
         ImageView iv = new ImageView(ctx);
         iv.setImageResource(iconRes);
         iv.setColorFilter(ink2);
@@ -450,6 +458,7 @@ public class Ui {
         int pad = dp(12);
         iv.setPadding(pad, pad, pad, pad);
         iv.setBackground(stateLayer(round(Color.TRANSPARENT, 20), ink2, 0x1F));
+        iv.setContentDescription(desc == null ? "操作" : desc);
         iv.setOnClickListener(v -> action.run());
         iv.setLayoutParams(new LinearLayout.LayoutParams(dp(48), dp(48)));
         return iv;
@@ -457,11 +466,16 @@ public class Ui {
 
     /** 图标按钮外壳（48dp 点击区，40dp 视觉圆），返回容器方便叠加小红点。 */
     public LinearLayout iconButtonWrap(int iconRes, Runnable action) {
+        return iconButtonWrap(iconRes, null, action);
+    }
+
+    public LinearLayout iconButtonWrap(int iconRes, String desc, Runnable action) {
         LinearLayout wrap = new LinearLayout(ctx);
         wrap.setOrientation(LinearLayout.HORIZONTAL);
         wrap.setGravity(Gravity.CENTER);
-        wrap.addView(iconButton(iconRes, action));
+        wrap.addView(iconButton(iconRes, desc, action));
         wrap.setOnClickListener(v -> action.run());
+        wrap.setContentDescription(desc == null ? "操作" : desc);
         return wrap;
     }
 

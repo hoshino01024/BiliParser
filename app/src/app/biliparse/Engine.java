@@ -1,6 +1,9 @@
 package app.biliparse;
 
 import android.content.Context;
+import android.os.Handler;
+import android.os.Looper;
+import android.widget.Toast;
 
 import app.biliparse.model.Parsed;
 import app.biliparse.model.ProviderInfo;
@@ -8,7 +11,11 @@ import app.biliparse.model.Stream;
 
 import org.json.JSONObject;
 
+import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStreamReader;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
@@ -25,10 +32,22 @@ import dalvik.system.DexClassLoader;
  * 2. 内置实现：classes.dex 里编译进去的那份，永远可用，热更内核出任何问题都会回落到这里。
  *
  * 界面只调这里，不直接碰 {@link Provider} / {@link BiliApi}。
+ *
+ * 热更内核的降级链（别再让「版本号写进去了但内核用不了」发生）：
+ * <pre>
+ *   下载 → 校验 sha256 → 落盘只读 → 动态加载 → 全部成功才写 coreVersion / coreSha
+ *                                       ↘ 任一步失败：coreVersion 清零 + 记失败（12h 内不重试同一版本）
+ * </pre>
  */
 public final class Engine {
 
     private static final String CORE_CLASS = "app.biliparse.core.CoreImpl";
+
+    /** 热更失败记录文件名（filesDir 根下）：内容 "版本号 失败时间戳"。 */
+    private static final String FAIL_FILE = "core-fail.txt";
+
+    /** 同一个内核版本失败后，多久之内不再自动下载重试（12 小时）。 */
+    static final long CORE_RETRY_COOLDOWN_MS = 12L * 3600 * 1000;
 
     private static final BiliApi BUILTIN = new BiliApi();
 
@@ -36,6 +55,10 @@ public final class Engine {
     // 在 synchronized 的 attach/reload 里写，但被大量无锁方法读；必须 volatile 保证跨线程可见性
     private static volatile CoreApi hot;
     private static boolean tried;
+    /** 最近一次热更内核异常的说明，界面上用来提示「已回退内置」。 */
+    private static volatile String lastCoreError = "";
+    /** 最近一次热更内核异常的原始异常，抛给上层时挂上去，别把真正的报错丢了。 */
+    private static volatile Throwable lastCoreThrowable;
 
     private Engine() {
     }
@@ -69,15 +92,122 @@ public final class Engine {
         return hot != null ? "热更内核 v" + hot.coreVersion() : "内置内核 v" + CoreVersion.CORE;
     }
 
-    /** 热更内核路径：文件存在、版本比内置高、能加载、接口版本对得上才算数。 */
-    private static CoreApi loadHot(Context c) {
+    /** 取出并清空最近一次热更内核异常说明（界面提示用）。 */
+    public static String consumeCoreError() {
+        String s = lastCoreError;
+        lastCoreError = "";
+        return s == null ? "" : s;
+    }
+
+    /** 最近一次热更内核异常（没有则 null）。 */
+    public static Throwable lastCoreThrowable() {
+        return lastCoreThrowable;
+    }
+
+    /**
+     * 应用刚下载好的内核：校验 sha256 → 动态加载 → 成功才落盘版本号。
+     * 任何一步失败都走降级（清版本号 + 记失败），绝不留下「版本号是新的但内核不能用」的状态。
+     *
+     * @return true 表示内核已生效
+     */
+    public static synchronized boolean applyCore(Context c, int version, String expectSha) {
+        if (c == null || version <= CoreVersion.CORE) return false;
+        String sha = expectSha == null ? "" : expectSha.trim();
+        if (sha.isEmpty()) {
+            // 没有 sha256 的内核不给用：无法验证就没法确认文件没被换过
+            markCoreFailed(c, version);
+            return false;
+        }
+        File dex = new File(new File(c.getFilesDir(), "core"), "core-" + version + ".dex");
+        CoreApi impl = loadCoreFile(dex, sha);
+        if (impl == null) {
+            markCoreFailed(c, version);
+            return false;
+        }
+        // 内核内部报的版本必须和清单一致，否则说明下到的文件不是这个版本
+        if (impl.coreVersion() != version || impl.coreVersion() <= CoreVersion.CORE) {
+            markCoreFailed(c, version);
+            return false;
+        }
+        // 全部成功之后才写版本号 / sha256，避免出现「版本号是新的但内核加载不了」
+        Prefs prefs = Prefs.get(c);
+        prefs.setCoreVersion(version);
+        prefs.setCoreSha(sha);
+        clearCoreFailed(c);
+        hot = impl;
+        tried = true;
+        return true;
+    }
+
+    /**
+     * 热更内核加载失败：落盘降级。
+     * - 把 prefs 里的 coreVersion 清零（下次启动不会再加载这个坏内核）
+     * - 记下「哪个版本、什么时候失败」，12 小时内不再自动下载同一个版本重试
+     */
+    static synchronized void markCoreFailed(Context c, int version) {
+        if (c == null) return;
         try {
             Prefs prefs = Prefs.get(c);
-            int v = prefs.coreVersion();
-            if (v <= CoreVersion.CORE) return null;
-            File dir = new File(c.getFilesDir(), "core");
-            File dex = new File(dir, "core-" + v + ".dex");
-            if (!dex.isFile() || dex.length() <= 0) return null;
+            prefs.setCoreVersion(0);
+            prefs.setCoreSha("");
+            FileOutputStream fos = new FileOutputStream(coreFailFile(c));
+            try {
+                fos.write((version + " " + System.currentTimeMillis()).getBytes("UTF-8"));
+                fos.flush();
+            } finally {
+                fos.close();
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 成功装上内核后清掉失败记录。 */
+    static void clearCoreFailed(Context c) {
+        if (c == null) return;
+        try {
+            File f = coreFailFile(c);
+            if (f.exists()) f.delete();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 同一个版本是否在冷却期内（刚失败过）。 */
+    static boolean coreFailedRecently(Context c, int version) {
+        if (c == null) return false;
+        try {
+            File f = coreFailFile(c);
+            if (!f.isFile()) return false;
+            BufferedReader r = new BufferedReader(new InputStreamReader(new FileInputStream(f), "UTF-8"));
+            try {
+                String line = r.readLine();
+                if (line == null) return false;
+                String[] p = line.trim().split("\\s+");
+                if (p.length < 2) return false;
+                int v = Integer.parseInt(p[0]);
+                long at = Long.parseLong(p[1]);
+                return v == version && System.currentTimeMillis() - at < CORE_RETRY_COOLDOWN_MS;
+            } finally {
+                r.close();
+            }
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private static File coreFailFile(Context c) {
+        return new File(c.getFilesDir(), FAIL_FILE);
+    }
+
+    /**
+     * 热更内核文件：先比对 sha256，再只读加载。任一步失败返回 null。
+     * sha256 用 prefs 里记下来的那份（下载成功时写的），磁盘上的字节必须一模一样。
+     */
+    private static CoreApi loadCoreFile(File dex, String expectSha) {
+        try {
+            if (dex == null || !dex.isFile() || dex.length() <= 0) return null;
+            if (expectSha == null || expectSha.trim().isEmpty()) return null;
+            String actual = Updater.sha256(dex);
+            if (actual == null || !actual.equalsIgnoreCase(expectSha.trim())) return null;
             try {
                 dex.setReadOnly();
             } catch (Throwable ignored) {
@@ -96,6 +226,87 @@ public final class Engine {
             return impl;
         } catch (Throwable t) {
             return null;
+        }
+    }
+
+    /**
+     * 热更内核：文件在、sha256 对得上、只读、能加载、接口版本够 → 才算有热更内核。
+     * 任何一步不过就落盘降级（清版本号 + 记失败），下次启动不会反复试同一个坏内核。
+     */
+    private static CoreApi loadHot(Context c) {
+        try {
+            Prefs prefs = Prefs.get(c);
+            int v = prefs.coreVersion();
+            if (v <= CoreVersion.CORE) return null;
+            File dex = new File(new File(c.getFilesDir(), "core"), "core-" + v + ".dex");
+            if (!dex.isFile() || dex.length() <= 0) {
+                // 文件根本不在（被清了 / 没下过）：不算「失败」，清掉版本号让下次重新下即可
+                try {
+                    prefs.setCoreVersion(0);
+                    prefs.setCoreSha("");
+                } catch (Throwable ignored) {
+                }
+                return null;
+            }
+            CoreApi impl = loadCoreFile(dex, prefs.coreSha());
+            if (impl == null) {
+                // 文件在但校验/加载不过：这才是真失败，落盘降级 + 记冷却
+                markCoreFailed(c, v);
+                return null;
+            }
+            return impl;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /**
+     * 热更内核跑起来抛异常时的降级：
+     * - hot 置 null（内存里立刻不用它）
+     * - 落盘降级（清 coreVersion，下次启动不再加载）
+     * - 记下原始异常，界面上提示「热更内核异常，已回退内置」
+     */
+    private static synchronized void disableHot(Throwable t) {
+        hot = null;
+        lastCoreThrowable = t;
+        String msg = describe(t);
+        lastCoreError = msg.isEmpty()
+                ? "热更内核异常，已回退内置解析"
+                : ("热更内核异常，已回退内置解析：" + msg);
+        Context c = app;
+        if (c == null) return;
+        try {
+            Prefs prefs = Prefs.get(c);
+            int v = prefs.coreVersion();
+            prefs.setCoreVersion(0);
+            prefs.setCoreSha("");
+            if (v > 0) markCoreFailed(c, v);
+        } catch (Throwable ignored) {
+        }
+        toast(lastCoreError);
+    }
+
+    private static String describe(Throwable t) {        if (t == null) return "";
+        String m = t.getMessage();
+        if (m == null || m.isEmpty()) m = t.getClass().getSimpleName();
+        return m;
+    }
+
+    /** 界面提示（解析跑在后台线程，必须切回主线程）。 */
+    private static void toast(final String msg) {
+        final Context c = app;
+        if (c == null) return;
+        try {
+            new Handler(Looper.getMainLooper()).post(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        Toast.makeText(c, msg, Toast.LENGTH_LONG).show();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
+        } catch (Throwable ignored) {
         }
     }
 
@@ -185,6 +396,11 @@ public final class Engine {
 
     // ---------------- 解析 / 取流 ----------------
 
+    /**
+     * 解析入口。热更内核优先；内核抛异常时：
+     * 立刻落盘降级（不再用这个内核），把原始异常记下来，
+     * 再用内置解析兜一次底；内置也失败时把原始异常挂上去，别把真正的报错丢了。
+     */
     public static Parsed parseAuto(String text, ParseConfig cfg) throws Exception {
         CoreApi h = hot;
         if (h != null) {
@@ -194,13 +410,25 @@ public final class Engine {
                     r.coreVersion = h.coreVersion();
                     return r;
                 }
-            } catch (Throwable ignored) {
-                // 热更内核出错就回落内置，别让解析直接不可用
+            } catch (Throwable t) {
+                // 热更内核出错：先降级（后面不会再拿它试第二次），再走内置
+                disableHot(t);
             }
         }
-        Parsed r = Provider.parseAuto(text, BUILTIN, cfg);
-        r.coreVersion = CoreVersion.CORE;
-        return r;
+        try {
+            Parsed r = Provider.parseAuto(text, BUILTIN, cfg);
+            r.coreVersion = CoreVersion.CORE;
+            return r;
+        } catch (Exception e) {
+            Throwable hotErr = lastCoreThrowable;
+            if (hotErr != null && hotErr != e) {
+                try {
+                    e.addSuppressed(hotErr);
+                } catch (Throwable ignored) {
+                }
+            }
+            throw e;
+        }
     }
 
     public static long testProvider(String id) throws Exception {
@@ -221,10 +449,23 @@ public final class Engine {
         if (h != null) {
             try {
                 return h.getPlayUrl(bvid, cid, qn);
-            } catch (Throwable ignored) {
+            } catch (Throwable t) {
+                // 取流失败多半是网络/风控，不是内核坏了：这里不降级，但把原始异常留住
+                lastCoreThrowable = t;
             }
         }
-        return BUILTIN.getPlayUrl(bvid, cid, qn);
+        try {
+            return BUILTIN.getPlayUrl(bvid, cid, qn);
+        } catch (Exception e) {
+            Throwable hotErr = lastCoreThrowable;
+            if (hotErr != null && hotErr != e) {
+                try {
+                    e.addSuppressed(hotErr);
+                } catch (Throwable ignored) {
+                }
+            }
+            throw e;
+        }
     }
 
     public static Stream pickStream(JSONObject dash, int qn) throws Exception {

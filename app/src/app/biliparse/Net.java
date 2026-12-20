@@ -2,6 +2,9 @@ package app.biliparse;
 
 import android.util.Base64;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
 import java.net.URLDecoder;
 
 /**
@@ -17,6 +20,47 @@ public final class Net {
             "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36";
 
     private Net() {
+    }
+
+    // ---------------- JSON 取值（防 "null" 陷阱） ----------------
+
+    /**
+     * 取字符串：字段缺失、JSON null、字面量 "null"、对象/数组，一律当默认值。
+     *
+     * 背景：Android（AOSP org.json）的 {@code optString(name, fallback)} 在字段是
+     * JSON null 时返回的是字符串 {@code "null"} 而不是 fallback。参考实现的 org.json
+     * 行为不同，直接用 optString 会出现「标题显示成 null」「拿 null 当直链去请求」这类坑。
+     * 所有取值都走这里。
+     */
+    public static String s(JSONObject o, String key, String def) {
+        if (o == null) return def;
+        Object v = o.opt(key);
+        if (v == null || v == JSONObject.NULL) return def;
+        if (v instanceof JSONObject || v instanceof JSONArray) return def;
+        String str = String.valueOf(v);
+        if (str.isEmpty() || "null".equals(str)) return def;
+        return str;
+    }
+
+    /** 同上，无默认值（缺省 / null 一律空串）。 */
+    public static String s(JSONObject o, String key) {
+        return s(o, key, "");
+    }
+
+    /** 取数组第 i 个元素（元素是 JSON null / 对象 / 数组时返回默认值）。 */
+    public static String s(JSONArray a, int i, String def) {
+        if (a == null) return def;
+        Object v = a.opt(i);
+        if (v == null || v == JSONObject.NULL) return def;
+        if (v instanceof JSONObject || v instanceof JSONArray) return def;
+        String str = String.valueOf(v);
+        if (str.isEmpty() || "null".equals(str)) return def;
+        return str;
+    }
+
+    /** 同上，无默认值。 */
+    public static String s(JSONArray a, int i) {
+        return s(a, i, "");
     }
 
     public static String uaFor(String url) {
@@ -78,8 +122,14 @@ public final class Net {
         // getMessage() 可能为 null，String.valueOf 会变成字符串 "null"，末尾回落就失效了
         String m = (e == null || e.getMessage() == null) ? "" : e.getMessage();
         String low = m.toLowerCase(java.util.Locale.US);
-        if (low.contains("http 4") || low.contains("not found")
-                || low.contains("404") || low.contains("410")) {
+        if (low.contains("http 403") || low.contains("http 401")) {
+            return "直链已失效或被拒绝访问，重新解析一次再试（" + m + "）";
+        }
+        if (low.contains("http 429")) {
+            return "被限流了，等一会儿再试（" + m + "）";
+        }
+        if (low.contains("http 404") || low.contains("http 410")
+                || low.contains("not found") || low.contains("http 4")) {
             return "内容可能已删除或设为私密（" + m + "）";
         }
         if (low.contains("http 5") || low.contains("502") || low.contains("503") || low.contains("504")) {

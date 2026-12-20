@@ -34,7 +34,9 @@ public final class KuaishouApi {
             + "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1";
 
     private static final String REFERER = "https://www.kuaishou.com/";
-    private static final int MAX_HOPS = 6;
+    // 跳转次数收到 4：快手分享页正常 1-2 跳就出数据，
+    // 再多跳基本是跳转环，而每次跳的超时都要算进整条解析链的 45 秒预算里。
+    private static final int MAX_HOPS = 4;
     private static final int MAX_BODY = 8 * 1024 * 1024;
 
     private static final Pattern IMG_PATH = Pattern.compile(
@@ -144,8 +146,8 @@ public final class KuaishouApi {
     private static Parsed build(JSONObject atlas, JSONObject single, JSONObject photo) {
         Parsed p = new Parsed();
         p.platform = Platforms.KUAISHOU;
-        p.title = photo.optString("caption", "");
-        p.author = photo.optString("userName", "");
+        p.title = Net.s(photo, "caption");
+        p.author = Net.s(photo, "userName");
         p.cover = firstUrl(photo.optJSONArray("coverUrls"));
         p.width = photo.optInt("width", 0);
         p.height = photo.optInt("height", 0);
@@ -162,7 +164,7 @@ public final class KuaishouApi {
             if (host.isEmpty()) host = "p23.a.yximgs.com";
             if (list != null && list.length() > 0) {
                 for (int i = 0; i < list.length(); i++) {
-                    String path = list.optString(i, "");
+                    String path = Net.s(list, i);
                     if (path.isEmpty()) continue;
                     imgs.add(path.startsWith("http") ? path : "https://" + host + path);
                 }
@@ -171,7 +173,7 @@ public final class KuaishouApi {
 
         // 单图 + 背景音乐：图集没给 list 时，图就是封面原图
         if (imgs.isEmpty() && single != null) {
-            String u = single.optString("url", "");
+            String u = Net.s(single, "url");
             if (u.isEmpty()) u = firstUrl(photo.optJSONArray("coverUrls"));
             if (!u.isEmpty()) imgs.add(u);
         }
@@ -202,7 +204,7 @@ public final class KuaishouApi {
     /** 图集背景音乐：atlas.music 是相对路径，要拼 musicCdnList[0].cdn。 */
     private static String audioOf(JSONObject atlas) {
         if (atlas == null) return "";
-        String path = atlas.optString("music", "");
+        String path = Net.s(atlas, "music");
         if (path.isEmpty()) return "";
         if (path.startsWith("http")) return path;
         String host = firstCdnObj(atlas.optJSONArray("musicCdnList"));
@@ -215,10 +217,10 @@ public final class KuaishouApi {
         if (o instanceof String) return (String) o;
         if (o instanceof JSONObject) {
             JSONObject j = (JSONObject) o;
-            String u = j.optString("url", "");
+            String u = Net.s(j, "url");
             if (!u.isEmpty()) return u;
-            String cdn = j.optString("cdn", "");
-            String path = j.optString("path", "");
+            String cdn = Net.s(j, "cdn");
+            String path = Net.s(j, "path");
             if (!path.isEmpty()) return path.startsWith("http") ? path : "https://" + cdn + path;
         }
         return "";
@@ -236,7 +238,7 @@ public final class KuaishouApi {
     private static String firstCdn(JSONArray arr) {
         if (arr == null || arr.length() == 0) return "";
         for (int i = 0; i < arr.length(); i++) {
-            String s = arr.optString(i, "");
+            String s = Net.s(arr, i);
             if (!s.isEmpty()) return s;
         }
         return "";
@@ -247,7 +249,7 @@ public final class KuaishouApi {
         for (int i = 0; i < arr.length(); i++) {
             JSONObject j = arr.optJSONObject(i);
             if (j != null) {
-                String s = j.optString("cdn", "");
+                String s = Net.s(j, "cdn");
                 if (!s.isEmpty()) return s;
             }
         }
@@ -326,8 +328,10 @@ public final class KuaishouApi {
             HttpURLConnection c = (HttpURLConnection) new URL(cur).openConnection();
             Page out = new Page();
             try {
-                c.setConnectTimeout(12000);
-                c.setReadTimeout(20000);
+                // 单跳压到 6s：外层一轮只给 12 秒，
+                // 连+读各 6 秒刚好收住，不会拖过整条解析链的总预算。
+                c.setConnectTimeout(6000);
+                c.setReadTimeout(6000);
                 c.setInstanceFollowRedirects(false);
                 c.setRequestProperty("User-Agent", UA);
                 c.setRequestProperty("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");

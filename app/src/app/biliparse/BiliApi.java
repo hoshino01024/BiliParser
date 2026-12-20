@@ -47,7 +47,21 @@ public class BiliApi {
     }};
 
     public static class ApiException extends Exception {
-        public ApiException(String m) { super(m); }
+        /**
+         * 值得重试吗？
+         * 4xx 是确定性错误（链接不对 / 权限不足 / 风控），重试没有意义；
+         * 5xx 是服务端临时故障，重试有意义。
+         */
+        public final boolean retryable;
+
+        public ApiException(String m) {
+            this(m, false);
+        }
+
+        public ApiException(String m, boolean retryable) {
+            super(m);
+            this.retryable = retryable;
+        }
     }
 
     private String buvid3 = "";
@@ -70,8 +84,10 @@ public class BiliApi {
     private HttpURLConnection open(String url, boolean follow, String range) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
         c.setInstanceFollowRedirects(follow);
-        c.setConnectTimeout(15000);
-        c.setReadTimeout(20000);
+        // 单次超时要压到整条解析预算之内：外层一轮只给 12 秒，
+        // 这里连+读各 6 秒最坏 12 秒刚好收得住，不会拖过外层预算。
+        c.setConnectTimeout(6000);
+        c.setReadTimeout(6000);
         c.setRequestProperty("User-Agent", UA);
         c.setRequestProperty("Referer", REFERER);
         c.setRequestProperty("Origin", "https://www.bilibili.com");
@@ -100,8 +116,10 @@ public class BiliApi {
                 JSONObject j = new JSONObject(readAll(c.getInputStream()));
                 JSONObject d = j.optJSONObject("data");
                 if (d != null) {
-                    buvid3 = d.optString("b_3", buvid3);
-                    buvid4 = d.optString("b_4", buvid4);
+                    // 用 Net.s：字段是 JSON null 时 optString 会返回字符串 "null"，
+                    // 那样 Cookie 会带上 buvid3=null，直接触发风控
+                    buvid3 = Net.s(d, "b_3", buvid3);
+                    buvid4 = Net.s(d, "b_4", buvid4);
                 }
             }
         } catch (Exception ignored) {
@@ -135,9 +153,12 @@ public class BiliApi {
                     Thread.sleep(1000L * (i + 1));
                     continue;
                 }
-                throw new ApiException(label + "返回异常（HTTP " + code + "）");
+                throw new ApiException(label + "返回异常（HTTP " + code + "）", code >= 500);
             } catch (ApiException e) {
-                throw e;
+                // 5xx 值得重试；4xx（风控 412 已在上面单独处理）重试没有意义
+                if (!e.retryable || i == 3) throw e;
+                last = e;
+                Thread.sleep(600L * (i + 1));
             } catch (Exception e) {
                 last = e;
                 if (i == 3) break;
@@ -155,20 +176,22 @@ public class BiliApi {
 
     // ---------- wbi 签名 ----------
 
-    private String mixinKey() throws Exception {
+    // 竞速时多个 provider 会并发调到这里，用 synchronized 防止重复请求 nav
+    // 和 mixin/mixinAt 的写撕裂（先写 mixin 再写 mixinAt，顺序反了会读到半新半旧的值）。
+    private synchronized String mixinKey() throws Exception {
         if (!mixin.isEmpty() && System.currentTimeMillis() - mixinAt < 6 * 3600 * 1000L) return mixin;
         JSONObject j = getJson("https://api.bilibili.com/x/web-interface/nav", "wbi 密钥");
         JSONObject d = j.optJSONObject("data");
         JSONObject img = d == null ? null : d.optJSONObject("wbi_img");
         if (img == null) throw new ApiException("获取 wbi 密钥失败");
-        String a = img.optString("img_url", "");
-        String b = img.optString("sub_url", "");
+        String a = Net.s(img, "img_url");
+        String b = Net.s(img, "sub_url");
         if (a.isEmpty() || b.isEmpty()) throw new ApiException("获取 wbi 密钥失败");
         String raw = name(a) + name(b);
         StringBuilder sb = new StringBuilder();
         for (int idx : MIXIN_TAB) sb.append(idx < raw.length() ? raw.charAt(idx) : "");
-        mixin = sb.substring(0, Math.min(32, sb.length()));
         mixinAt = System.currentTimeMillis();
+        mixin = sb.substring(0, Math.min(32, sb.length()));
         return mixin;
     }
 
@@ -248,7 +271,9 @@ public class BiliApi {
         if (bvid.isEmpty()) {
             JSONObject v = getJson("https://api.bilibili.com/x/web-interface/view?aid=" + aid, "视频信息");
             if (v.optInt("code", 0) != 0) throw new ApiException(friendly(v));
-            bvid = v.getJSONObject("data").optString("bvid");
+            String bvidNew = Net.s(v.getJSONObject("data"), "bvid");
+            if (bvidNew.isEmpty()) throw new ApiException("视频信息里没有 bvid（接口返回结构变了）");
+            bvid = bvidNew;
         }
         Resolved r = new Resolved();
         r.bvid = bvid;
@@ -262,8 +287,10 @@ public class BiliApi {
         if (!m.find()) return text;
         String code = m.group(1);
         Exception last = null;
-        // DNS 偶发失败（尤其挂着代理时）重试几次
-        for (int attempt = 0; attempt < 3; attempt++) {
+        // DNS 偶发失败（尤其挂着代理时）重试一次。
+        // 重试次数不能多：每次尝试 × 2 个域名 × 5 跳 × 12 秒 = 120 秒，
+        // 外层整条解析链只有 45 秒预算，多试也是白试。
+        for (int attempt = 0; attempt < 2; attempt++) {
             String[] hosts = {"https://b23.tv/", "https://bili2233.cn/"};
             for (String host : hosts) {
                 try {
@@ -274,14 +301,15 @@ public class BiliApi {
                     last = e;
                 }
             }
-            Thread.sleep(400L * (attempt + 1));
+            if (attempt == 0) Thread.sleep(400L);
         }
         String reason = last == null ? "未知错误" : (last.getMessage() == null ? last.toString() : last.getMessage());
         throw new ApiException("短链解析失败（" + reason + "）。可以先把链接分享到浏览器打开，复制完整链接再试。");
     }
 
     private String follow(String url) throws Exception {
-        for (int i = 0; i < 5; i++) {
+        // 跳转次数收到 3：b23.tv 正常 1-2 跳就到目标，再多跳通常是跳转环
+        for (int i = 0; i < 3; i++) {
             HttpURLConnection c = open(url, false, null);
             int code = c.getResponseCode();
             String loc = c.getHeaderField("Location");
@@ -333,12 +361,12 @@ public class BiliApi {
     }
 
     private static String friendly(JSONObject j) {
-        String code = j.optString("code");
+        String code = Net.s(j, "code");
         if ("-404".equals(code)) return "视频不存在或已被删除";
         if ("-403".equals(code)) return "没有访问权限（可能是私有/充电视频）";
         if ("62002".equals(code)) return "视频不可见（可能是私密视频）";
         if ("62004".equals(code)) return "视频审核中";
-        return "B站接口返回错误：" + j.optString("message", code);
+        return "B站接口返回错误：" + Net.s(j, "message", code);
     }
 
     // ---------- 清晰度 ----------
@@ -359,7 +387,7 @@ public class BiliApi {
                 q.qn = qn;
                 q.label = QN_LABEL.containsKey(qn) ? QN_LABEL.get(qn) : (v.optInt("height", 0) + "P");
                 q.height = v.optInt("height", 0);
-                q.frameRate = v.optString("frameRate", "");
+                q.frameRate = Net.s(v, "frameRate");
                 byQn.put(qn, q);
             }
         }
@@ -375,7 +403,7 @@ public class BiliApi {
         JSONObject chosen = null;
         for (int i = 0; i < videos.length(); i++) {
             JSONObject v = videos.optJSONObject(i);
-            if (v != null && v.optInt("id", 0) == qn && v.optString("codecs", "").toLowerCase(Locale.US).startsWith("avc")) {
+            if (v != null && v.optInt("id", 0) == qn && Net.s(v, "codecs").toLowerCase(Locale.US).startsWith("avc")) {
                 chosen = v;
                 break;
             }
@@ -409,14 +437,22 @@ public class BiliApi {
 
     private static String firstUrl(JSONObject o) throws Exception {
         List<String> urls = new ArrayList<>();
-        String base = o.optString("baseUrl", "");
+        // 全部走 Net.s：baseUrl 为 JSON null 时 optString 会返回字符串 "null"，
+        // 那样就会拿 "null" 当直链去请求，真正的 backupUrl 反而永远用不上
+        String base = Net.s(o, "baseUrl");
         if (!base.isEmpty()) urls.add(base);
-        String base2 = o.optString("base_url", "");
+        String base2 = Net.s(o, "base_url");
         if (!base2.isEmpty()) urls.add(base2);
         JSONArray bu = o.optJSONArray("backupUrl");
-        if (bu != null) for (int i = 0; i < bu.length(); i++) urls.add(bu.optString(i));
+        if (bu != null) for (int i = 0; i < bu.length(); i++) {
+            String u = Net.s(bu, i);
+            if (!u.isEmpty()) urls.add(u);
+        }
         JSONArray bu2 = o.optJSONArray("backup_url");
-        if (bu2 != null) for (int i = 0; i < bu2.length(); i++) urls.add(bu2.optString(i));
+        if (bu2 != null) for (int i = 0; i < bu2.length(); i++) {
+            String u = Net.s(bu2, i);
+            if (!u.isEmpty()) urls.add(u);
+        }
         if (urls.isEmpty()) throw new ApiException("取流地址为空");
         return urls.get(0);
     }

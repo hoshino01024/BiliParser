@@ -44,6 +44,9 @@ public final class Updater {
     public static final String DEFAULT_CORE_SOURCE =
             "https://raw.githubusercontent.com/hoshino01024/BiliParser/main/core.json";
 
+    /** 自动检查内核清单的最小间隔（6 小时）：手动点「热更新」不受此限制。 */
+    public static final long CORE_CHECK_INTERVAL_MS = 6L * 3600 * 1000;
+
     private static final String UA = Net.MOBILE_UA;
 
     public interface Progress {
@@ -184,19 +187,45 @@ public final class Updater {
         i.changelog = str(j, "changelog", "");
         if (i.coreVersion <= 0) throw new Exception("内核清单里没有 coreVersion");
         if (i.url.isEmpty()) throw new Exception("内核清单里没有 url");
+        // 内核是要动态加载执行的代码，没有 sha256 就没有任何东西能证明它没被换过 → 拒绝
+        if (i.sha256.isEmpty()) throw new Exception("内核清单里没有 sha256，拒绝加载无法校验的内核");
         return i;
     }
 
     /**
      * 检查并启用更新的内核。返回启用的版本号（0 = 没有更新或不需要）。
      * 下载后校验大小和 sha256，落盘设只读，然后立即 reload —— 不用重启、不用安装。
+     *
+     * 降级链（顺序不能反）：
+     *   下载 → 校验 → 落盘只读 → 动态加载 → 全部成功才写版本号；
+     *   任一步失败都清掉版本号并记录失败，12 小时内不再自动重试同一个版本。
      */
     public static int checkAndApplyCore(Context c) throws Exception {
+        // 用户在更新页手动点「热更新」→ 强制检查；启动时的后台自动检查 → 走节流和冷却期
+        boolean manual = (c instanceof UpdateActivity);
+        return checkAndApplyCore(c, manual);
+    }
+
+    /**
+     * @param manual true = 用户手动触发：跳过检查节流，也允许重试刚失败过的版本。
+     */
+    public static int checkAndApplyCore(Context c, boolean manual) throws Exception {
+        Prefs prefs = Prefs.get(c);
+        long last = prefs.coreCheckAt();
+        if (!manual && last > 0 && System.currentTimeMillis() - last < CORE_CHECK_INTERVAL_MS) {
+            // 最近才查过：别每次开 App 都打一次网络
+            return 0;
+        }
+        // 先记时间再发请求：网络失败也不要每次开 App 都重试
+        prefs.setCoreCheckAt(System.currentTimeMillis());
         CoreInfo info = fetchCore(c);
-        Prefs.get(c).setCoreCheckAt(System.currentTimeMillis());
         if (info.coreVersion <= Engine.coreVersion()) return 0;
         if (info.apiLevel > CoreApi.API_LEVEL) {
             throw new Exception("内核接口版本 " + info.apiLevel + " 比 App 新，要先更新 App");
+        }
+        // 同一个版本刚失败过：别再自动下一遍、下一遍还是失败（用户手动点时绕过）
+        if (!manual && Engine.coreFailedRecently(c, info.coreVersion)) {
+            throw new Exception("内核 v" + info.coreVersion + " 上次加载失败，12 小时内不再自动重试");
         }
         File dir = new File(c.getFilesDir(), "core");
         if (!dir.exists() && !dir.mkdirs()) throw new Exception("无法创建内核目录");
@@ -214,8 +243,11 @@ public final class Updater {
             dest.delete();
             throw new Exception("无法把内核设为只读（系统不允许动态加载可写 dex）");
         }
-        Prefs.get(c).setCoreVersion(info.coreVersion);
-        Prefs.get(c).setCoreSha(info.sha256);
+        // 关键：加载成功之后才让 Engine 写版本号；加载失败走降级，不留坏状态
+        if (!Engine.applyCore(c, info.coreVersion, info.sha256)) {
+            dest.delete();
+            throw new Exception("内核下载成功但加载失败，已回退内置解析（不会影响使用）");
+        }
 
         // 旧内核清掉，只留当前版本
         File[] fs = dir.listFiles();
@@ -225,10 +257,6 @@ public final class Updater {
                     f.delete();
                 }
             }
-        }
-        Engine.reload();
-        if (!Engine.hotActive()) {
-            throw new Exception("内核已下载但加载失败，已回退内置解析（不会影响使用）");
         }
         return Engine.coreVersion();
     }
@@ -247,8 +275,9 @@ public final class Updater {
         }
         if (last != null) throw last;
         if (expectSize > 0 && dest.length() != expectSize) {
+            long actual = dest.length(); // 先记下来，delete 之后 length() 恒为 0
             dest.delete();
-            throw new Exception("内核大小不对（" + dest.length() + " / " + expectSize + "）");
+            throw new Exception("内核大小不对（" + actual + " / " + expectSize + "）");
         }
         if (!expectSha.isEmpty() && !sha256(dest).equalsIgnoreCase(expectSha)) {
             dest.delete();
@@ -366,8 +395,9 @@ public final class Updater {
         if (last != null) throw last;
 
         if (info.size > 0 && dest.length() != info.size) {
+            long actual = dest.length(); // 先记下来，delete 之后 length() 恒为 0
             dest.delete();
-            throw new Exception("安装包大小不对（" + dest.length() + " / " + info.size + "）");
+            throw new Exception("安装包大小不对（" + actual + " / " + info.size + "）");
         }
         if (!info.sha256.isEmpty()) {
             String actual = sha256(dest);

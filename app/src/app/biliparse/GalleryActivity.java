@@ -33,13 +33,14 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
-import java.io.ByteArrayOutputStream;
-import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.util.ArrayList;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
 /**
  * 图集界面（快手图集 / 小红书图文都走这里）。
@@ -67,8 +68,22 @@ public class GalleryActivity extends Activity {
     private GridView grid;
     private Adapter adapter;
     private LruCache<String, Bitmap> cache;
-    private ExecutorService pool;
+    /** 网格缩略图：固定 4 线程 + 有界队列，满了丢最老（保证用户当前看到的先下）。 */
+    private ThreadPoolExecutor pool;
+    /** 大图解码：单线程；翻页靠代次作废旧任务，避免并发解大图。 */
+    private ExecutorService viewerPool;
+    /** 保存图片/音频：单线程独立池，不跟缩略图抢队列（缩略图队列满了会丢任务）。 */
+    private ExecutorService savePool;
     private final Handler main = new Handler(Looper.getMainLooper());
+
+    /** 正在下载的缩略图任务：URL → 任务（只在主线程读写）。 */
+    private final java.util.Map<String, ImgTask> running = new java.util.HashMap<>();
+    /** 每个 URL 当前有几个格子在等（主线程读写）。 */
+    private final java.util.Map<String, Integer> demand = new java.util.HashMap<>();
+    /** 被队列挤掉、但还有人等的任务，等有位置了再补排（主线程读写）。 */
+    private final java.util.List<ImageJob> retry = new ArrayList<>();
+    /** 大图代次：翻页后旧的解码任务直接作废，不解码也不用。 */
+    private volatile int viewerGen = 0;
 
     private TextView columnsBtn;
     private TextView status;
@@ -123,7 +138,9 @@ public class GalleryActivity extends Activity {
                 return value.getByteCount() / 1024;
             }
         };
-        pool = Executors.newFixedThreadPool(4);
+        pool = newGridPool();
+        viewerPool = Executors.newSingleThreadExecutor();
+        savePool = Executors.newSingleThreadExecutor();
 
         applyChrome();
         build();
@@ -137,9 +154,12 @@ public class GalleryActivity extends Activity {
     protected void onDestroy() {
         movieMode = false;
         main.removeCallbacks(movieTick);
+        main.removeCallbacksAndMessages(null);
         if (view != null) view.release();
         releaseMusic();
         pool.shutdownNow();
+        if (viewerPool != null) viewerPool.shutdownNow();
+        if (savePool != null) savePool.shutdownNow();
         super.onDestroy();
     }
 
@@ -202,7 +222,7 @@ public class GalleryActivity extends Activity {
         bar.setGravity(Gravity.CENTER_VERTICAL);
         bar.setMinimumHeight(ui.dp(60));
         bar.setPadding(ui.dp(4), 0, ui.dp(8), 0);
-        bar.addView(ui.iconButton(R.drawable.ic_arrow_back, this::finish));
+        bar.addView(ui.iconButton(R.drawable.ic_arrow_back, "返回", this::finish));
 
         LinearLayout titles = new LinearLayout(this);
         titles.setOrientation(LinearLayout.VERTICAL);
@@ -521,16 +541,29 @@ public class GalleryActivity extends Activity {
         viewerBusy.setText("加载中…");
         viewerBusy.setVisibility(thumb == null ? View.VISIBLE : View.GONE);
 
-        pool.execute(() -> {
-            final Bitmap full = decodeImage(url, Math.max(1080, getResources().getDisplayMetrics().widthPixels));
+        // 代次：翻页后上一页的任务直接作废（解码前就检查，不再白解一张大图）
+        final int gen = ++viewerGen;
+        final int target = Math.max(1080, getResources().getDisplayMetrics().widthPixels);
+        // 大图页接管这张图 → 网格那边同一张图的缩略图任务没必要再下了
+        cancelGridTask(url);
+        viewerPool.execute(() -> {
+            if (gen != viewerGen) return;   // 已经翻页 → 不解码
+            final Bitmap full = decodeImage(url, target);
             main.post(() -> {
                 if (isFinishing() || isDestroyed()) return;
-                if (viewerIndex != i || viewer.getVisibility() != View.VISIBLE) return;
+                if (gen != viewerGen || viewerIndex != i || viewer.getVisibility() != View.VISIBLE) return;
                 if (full != null) {
                     view.setImageBitmap(full);
                     viewerBusy.setVisibility(View.GONE);
-                } else if (thumb == null) {
-                    viewerBusy.setText("加载失败，左右滑动试试别的");
+                    // 网格那个任务被取消了，这里顺带给它补一张缩略图
+                    Bitmap th = thumbOf(full);
+                    if (th != null) {
+                        cache.put(url, th);
+                        applyThumb(url, th);
+                    }
+                } else {
+                    if (thumb == null) viewerBusy.setText("加载失败，左右滑动试试别的");
+                    applyThumb(url, null);
                 }
             });
         });
@@ -619,7 +652,7 @@ public class GalleryActivity extends Activity {
         showStatus("准备保存…");
         final ArrayList<String> list = new ArrayList<>(items);
         final String base = artworkTitle;
-        pool.execute(() -> {
+        savePool.execute(() -> {
             int ok = 0;
             for (int i = 0; i < list.size(); i++) {
                 final int idx = i;
@@ -645,7 +678,7 @@ public class GalleryActivity extends Activity {
         showStatus("保存第 " + (index + 1) + " 张…");
         final String url = items.get(index);
         final String base = artworkTitle.isEmpty() ? "image" : artworkTitle;
-        pool.execute(() -> {
+        savePool.execute(() -> {
             String msg;
             try {
                 Downloader.saveImage(GalleryActivity.this, url, base + "_" + (index + 1));
@@ -666,7 +699,7 @@ public class GalleryActivity extends Activity {
         saving = true;
         showStatus("保存背景音乐…");
         final String base = artworkTitle.isEmpty() ? "audio" : artworkTitle;
-        pool.execute(() -> {
+        savePool.execute(() -> {
             String msg;
             try {
                 Downloader.saveAudio(GalleryActivity.this, audioUrl, base);
@@ -694,6 +727,300 @@ public class GalleryActivity extends Activity {
 
     // ---------------- 图片加载 ----------------
 
+    /** 缩略图目标宽度的下限 / 上限（像素）。 */
+    private static final int THUMB_MIN_W = 240;
+    private static final int THUMB_MAX_W = 1440;
+    /** 单张图片超过这个体积就只走 CDN 缩略图，不再拉原图。 */
+    private static final long MAX_ORIGINAL_BYTES = 8L * 1024 * 1024;
+    /** BufferedInputStream 的标记上限：够回退重读图片头即可。 */
+    private static final int MARK_LIMIT = 4 * 1024 * 1024;
+
+    /** 网格缩略图用的线程池：4 线程 + 16 队列，满了丢最老。 */
+    private ThreadPoolExecutor newGridPool() {
+        return new ThreadPoolExecutor(4, 4, 0L, TimeUnit.MILLISECONDS,
+                new ArrayBlockingQueue<Runnable>(16),
+                new java.util.concurrent.RejectedExecutionHandler() {
+                    @Override
+                    public void rejectedExecution(Runnable r, ThreadPoolExecutor e) {
+                        if (e.isShutdown()) return;
+                        // 队列满了：丢掉队首（最老、最可能已经没人要的那个），
+                        // 把它登记到 retry，等有位置了再补排 —— 不递归，避免死循环
+                        for (int i = 0; i < 32; i++) {
+                            if (e.getQueue().offer(r)) return;    // 腾出位置了 → 放进去
+                            Runnable old = e.getQueue().poll();
+                            if (old == null) break;
+                            if (old instanceof ImageJob) ((ImageJob) old).cancel();
+                        }
+                        // 还是放不下 → 登记进 retry，等有空位再补排，别把任务丢掉
+                        if (r instanceof ImageJob) ((ImageJob) r).cancel();
+                    }
+                });
+    }
+
+    /**
+     * 一次缩略图下载：同一个 URL 同时只会存在一个任务。
+     * 任务对象里的字段要么在主线程读写，要么是 volatile。
+     */
+    private class ImgTask {
+        final String url;
+        final int targetPx;
+        /** 等这张图的格子（带代次，结果回来时校验）。 */
+        final java.util.List<Waiter> waiters = new java.util.concurrent.CopyOnWriteArrayList<>();
+        /** 还有格子在等这张图吗？主线程写，后台线程读。 */
+        volatile boolean wanted = true;
+        /** 被队列淘汰 / 被大图页接管后作废。 */
+        volatile boolean cancelled;
+        /** 被大图页接管：这张图由大图页负责，网格别再下了。 */
+        volatile boolean takenOver = false;
+
+        ImgTask(String url, int targetPx) {
+            this.url = url;
+            this.targetPx = targetPx;
+        }
+    }
+
+    /** 等某张图的格子 + 发起请求时的代次（过期结果直接丢弃）。 */
+    private class Waiter {
+        final Cell cell;
+        final int gen;
+
+        Waiter(Cell cell, int gen) {
+            this.cell = cell;
+            this.gen = gen;
+        }
+    }
+
+    /** 缩略图下载任务：排队期间没人要了就在开跑前放弃，不浪费流量。 */
+    private class ImageJob implements Runnable {
+        final ImgTask task;
+
+        ImageJob(ImgTask task) {
+            this.task = task;
+        }
+
+        /** 被队列挤掉时作废（主线程调用）。 */
+        void cancel() {
+            task.cancelled = true;
+            running.remove(task.url, task);
+            // 还有格子在等这张图 → 记下来，等有位置了再补排（别让那一格一直转圈）
+            if (task.wanted && !retry.contains(this)) retry.add(this);
+        }
+
+        @Override
+        public void run() {
+            if (task.cancelled || task.takenOver || !task.wanted) {
+                // 排队这一会儿已经没人要这张图了 → 直接放弃，别下
+                main.post(() -> {
+                    running.remove(task.url, task);
+                    flushRetry();
+                });
+                return;
+            }
+            final Bitmap bm = decodeImage(task.url, task.targetPx);
+            main.post(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                running.remove(task.url, task);
+                if (bm != null) cache.put(task.url, bm);
+                for (Waiter w : task.waiters) {
+                    Cell c = w.cell;
+                    if (w.gen != c.gen) continue;          // 格子已经换图了 → 过期结果
+                    if (!task.url.equals(c.url)) continue;
+                    if (bm != null) c.show(bm);
+                    else c.fail();
+                }
+                flushRetry();
+            });
+        }
+    }
+
+    /** 有位置了：把刚才被挤掉、但还有人等的任务补排回去。 */
+    private void flushRetry() {
+        while (!retry.isEmpty()) {
+            ImageJob j = retry.remove(0);
+            if (!j.task.wanted) continue;                 // 没人要了 → 算了
+            if (j.task.takenOver) continue;               // 大图页接管了 → 不重复下
+            if (running.get(j.task.url) != null) continue; // 已经有人重新发起了
+            j.task.cancelled = false;
+            running.put(j.task.url, j.task);
+            try {
+                pool.execute(j);
+            } catch (java.util.concurrent.RejectedExecutionException e) {
+                running.remove(j.task.url, j.task);
+                j.task.cancelled = true;
+                break;                                     // 队列还是满的，等下轮
+            }
+        }
+    }
+
+    /** 请求一张缩略图：已经在下就排队等，不重复下载。 */
+    private void request(String u, Cell cell, int gen) {
+        ImgTask t = running.get(u);
+        if (t != null && !t.cancelled) {
+            t.waiters.add(new Waiter(cell, gen));
+            return;
+        }
+        if (t != null) running.remove(u);   // 旧任务已作废，重开一个
+        ImgTask nt = new ImgTask(u, thumbTarget());
+        nt.waiters.add(new Waiter(cell, gen));
+        nt.wanted = demand.get(u) != null;
+        running.put(u, nt);
+        try {
+            pool.execute(new ImageJob(nt));
+        } catch (java.util.concurrent.RejectedExecutionException e) {
+            running.remove(u, nt);
+            nt.cancelled = true;
+        }
+    }
+
+    /** 有一个格子开始等这张图。 */
+    private void acquireUrl(String u) {
+        Integer c = demand.get(u);
+        demand.put(u, c == null ? 1 : c + 1);
+        ImgTask t = running.get(u);
+        if (t != null) t.wanted = true;
+    }
+
+    /** 没有格子再等这张图了（格子被复用去显示别的图）。 */
+    private void releaseUrl(String u) {
+        if (u == null || u.isEmpty()) return;
+        Integer c = demand.get(u);
+        if (c == null) return;
+        if (c <= 1) {
+            demand.remove(u);
+            ImgTask t = running.get(u);
+            if (t != null) t.wanted = false;   // 后台线程看到就会放弃这次下载
+        } else {
+            demand.put(u, c - 1);
+        }
+    }
+
+    /** 网格这一格要显示的缩略图宽度（像素）：按格子实际大小，不再乘 2 放大到 4 倍面积。 */
+    private int thumbTarget() {
+        return Math.max(THUMB_MIN_W, Math.min(THUMB_MAX_W, cellPx));
+    }
+
+    /** 大图页接管某张图后，把网格那边同一张图的任务作废（避免两处重复下载）。 */
+    private void cancelGridTask(String url) {
+        ImgTask t = running.get(url);
+        if (t != null) {
+            t.takenOver = true;
+            t.cancelled = true;
+        }
+    }
+
+    /** 大图解出来的图顺带给网格补一张缩略图（网格那个任务已经被取消）。 */
+    private void applyThumb(String url, Bitmap bm) {
+        ImgTask t = running.get(url);
+        if (t == null) return;
+        running.remove(url, t);
+        t.cancelled = true;
+        for (Waiter w : t.waiters) {
+            Cell c = w.cell;
+            if (w.gen != c.gen) continue;
+            if (!url.equals(c.url)) continue;
+            if (bm != null) c.show(bm);
+            else c.fail();
+        }
+    }
+
+    /** 从大图缩出网格用的缩略图。 */
+    private Bitmap thumbOf(Bitmap full) {
+        try {
+            int t = Math.max(120, cellPx);
+            int w = full.getWidth(), h = full.getHeight();
+            float k = (float) t / Math.max(w, h);
+            int nw = Math.max(1, Math.round(w * k));
+            int nh = Math.max(1, Math.round(h * k));
+            return Bitmap.createScaledBitmap(full, nw, nh, true);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /**
+     * 给认得出的 CDN 拼缩略图参数（快手 yximgs / 小红书 xhscdn 等）。
+     * 拼不出来就原样返回，走原来的地址。
+     */
+    private static String thumbUrl(String url, int targetPx) {
+        if (url == null || url.isEmpty()) return url;
+        String u = url.toLowerCase(java.util.Locale.US);
+        boolean cdn = u.contains("yximgs.com") || u.contains("kwimgs.com") || u.contains("kwaidc.com")
+                || u.contains("xhscdn.com") || u.contains("douyinpic.com");
+        if (!cdn) return url;
+        if (u.contains("imageview2")) return url;   // 已经是缩略图地址
+        int w = Math.max(THUMB_MIN_W, Math.min(THUMB_MAX_W, targetPx));
+        return url + (url.contains("?") ? "&" : "?") + "imageView2/2/w/" + w;
+    }
+
+    private HttpURLConnection openImage(String url) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        c.setConnectTimeout(12000);
+        c.setReadTimeout(22000);
+        c.setRequestProperty("User-Agent", Net.uaFor(url));
+        String ref = Net.refererFor(url);
+        if (ref != null) c.setRequestProperty("Referer", ref);
+        c.setInstanceFollowRedirects(true);
+        return c;
+    }
+
+    /**
+     * 下载并解码一张图。
+     *
+     * - 采样：最长边收敛到 targetPx（原来 while 条件算错，竖图会原尺寸解码成几十 MB）。
+     * - 内存：不再把整张原图搬进堆，用 BufferedInputStream mark/reset 读两遍
+     *   （第一遍只读文件头算 inSampleSize，第二遍按采样解码），峰值只剩解码出来的位图。
+     * - 体积：先看 content-length，太大就退回更小的缩略图地址。
+     */
+    private Bitmap decodeImage(String rawUrl, int targetPx) {
+        HttpURLConnection c = null;
+        String url = thumbUrl(rawUrl, targetPx);
+        try {
+            c = openImage(url);
+            int code = c.getResponseCode();
+            if (code != 200 && code != 206) return null;
+            long len = c.getContentLengthLong();
+            if (len > MAX_ORIGINAL_BYTES) {
+                // 还是太大 → 再退一步，要更小的缩略图
+                String small = thumbUrl(rawUrl, Math.max(THUMB_MIN_W, targetPx / 2));
+                if (!small.equals(url)) {
+                    c.disconnect();
+                    url = small;
+                    c = openImage(url);
+                    code = c.getResponseCode();
+                    if (code != 200 && code != 206) return null;
+                }
+            }
+
+            java.io.BufferedInputStream in =
+                    new java.io.BufferedInputStream(c.getInputStream(), 128 * 1024);
+            in.mark(MARK_LIMIT);
+            BitmapFactory.Options o = new BitmapFactory.Options();
+            o.inJustDecodeBounds = true;
+            BitmapFactory.decodeStream(in, null, o);
+            if (o.outWidth <= 0 || o.outHeight <= 0) return null;
+            int longest = Math.max(o.outWidth, o.outHeight);
+            int sample = 1;
+            // 最长边 / sample 收敛到 targetPx（原来写成 longest/(sample*2) >= target，
+            // 最长边很大时只算得出 sample=1，3000px 的原图会原尺寸解码成 36MB）
+            while (longest / sample > targetPx && sample < 64) sample *= 2;
+            o.inJustDecodeBounds = false;
+            o.inSampleSize = sample;
+            try {
+                in.reset();
+            } catch (java.io.IOException e) {
+                // 标记失效（解码器读过头了）→ 重开一次连接直接解码
+                try { c.disconnect(); } catch (Throwable ignored) { }
+                c = openImage(url);
+                return BitmapFactory.decodeStream(c.getInputStream(), null, o);
+            }
+            return BitmapFactory.decodeStream(in, null, o);
+        } catch (Throwable t) {
+            return null;
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+
     private void startPulse(View v) {
         Object tag = v.getTag();
         if (tag instanceof android.animation.ObjectAnimator) return;
@@ -713,46 +1040,6 @@ public class GalleryActivity extends Activity {
             v.setTag(null);
         }
         v.setAlpha(1f);
-    }
-
-    private Bitmap decodeImage(String url, int targetPx) {
-        HttpURLConnection c = null;
-        try {
-            c = (HttpURLConnection) new URL(url).openConnection();
-            c.setConnectTimeout(12000);
-            c.setReadTimeout(22000);
-            c.setRequestProperty("User-Agent", Net.uaFor(url));
-            String ref = Net.refererFor(url);
-            if (ref != null) c.setRequestProperty("Referer", ref);
-            c.setInstanceFollowRedirects(true);
-            int code = c.getResponseCode();
-            if (code != 200 && code != 206) return null;
-            InputStream in = c.getInputStream();
-            ByteArrayOutputStream bos = new ByteArrayOutputStream();
-            byte[] buf = new byte[16384];
-            int n;
-            int total = 0;
-            while ((n = in.read(buf)) > 0) {
-                total += n;
-                if (total > 24 * 1024 * 1024) break;
-                bos.write(buf, 0, n);
-            }
-            in.close();
-            byte[] data = bos.toByteArray();
-            BitmapFactory.Options o = new BitmapFactory.Options();
-            o.inJustDecodeBounds = true;
-            BitmapFactory.decodeByteArray(data, 0, data.length, o);
-            int sample = 1;
-            int longest = Math.max(o.outWidth, o.outHeight);
-            while (longest / (sample * 2) >= targetPx) sample *= 2;
-            o.inJustDecodeBounds = false;
-            o.inSampleSize = sample;
-            return BitmapFactory.decodeByteArray(data, 0, data.length, o);
-        } catch (Throwable t) {
-            return null;
-        } finally {
-            if (c != null) c.disconnect();
-        }
     }
 
     // ---------------- 网格 ----------------
@@ -795,6 +1082,8 @@ public class GalleryActivity extends Activity {
         final TextView bad;
         String url = "";
         int pos = -1;
+        /** 每次 bind 自增：用来判断回来的结果是不是已经过期。 */
+        int gen = 0;
 
         Cell() {
             super(GalleryActivity.this);
@@ -809,6 +1098,7 @@ public class GalleryActivity extends Activity {
             img = new ImageView(GalleryActivity.this);
             img.setScaleType(ImageView.ScaleType.CENTER_CROP);
             img.setVisibility(View.INVISIBLE);
+            img.setContentDescription("图集图片");
             addView(img, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
@@ -822,7 +1112,14 @@ public class GalleryActivity extends Activity {
 
         void bind(int position) {
             pos = position;
-            url = items.get(position);
+            String u = items.get(position);
+            if (!u.equals(url)) {
+                // 这一格换图了：旧图没人等了 → 后台那个任务可以放弃
+                releaseUrl(url);
+                url = u;
+                acquireUrl(u);
+            }
+            gen++;
             stopPulse(skel);
             img.setVisibility(View.INVISIBLE);
             img.setImageDrawable(null);
@@ -835,7 +1132,7 @@ public class GalleryActivity extends Activity {
             }
             skel.setVisibility(View.VISIBLE);
             startPulse(skel);
-            load(position, url);
+            request(url, this, gen);
         }
 
         void show(Bitmap bm) {
@@ -850,19 +1147,6 @@ public class GalleryActivity extends Activity {
             skel.setVisibility(View.GONE);
             img.setVisibility(View.GONE);
             bad.setVisibility(View.VISIBLE);
-        }
-
-        private void load(final int position, final String u) {
-            pool.execute(() -> {
-                final Bitmap bm = decodeImage(u, cellPx * 2);
-                main.post(() -> {
-                    if (isFinishing() || isDestroyed()) return;
-                    if (bm != null) cache.put(u, bm);
-                    if (!u.equals(url) || pos != position) return;
-                    if (bm != null) show(bm);
-                    else fail();
-                });
-            });
         }
     }
 

@@ -13,8 +13,22 @@ import java.net.URLEncoder;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletionService;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorCompletionService;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -118,9 +132,26 @@ public abstract class Provider {
         return Platforms.detect(text);
     }
 
+    // ---------------- 自动策略：预算 + 竞速 ----------------
+
+    /** 第一轮：只试测速最快的那一个，最多等这么久（毫秒）。 */
+    private static final long FIRST_ROUND_BUDGET_MS = 12_000L;
+    /** 整条解析链的总预算（毫秒）：超了就收手，绝不无限等。 */
+    private static final long TOTAL_BUDGET_MS = 45_000L;
+    /** 失败接口的惩罚耗时（毫秒）：让它沉底，别每次都排在第一个白等一轮超时。 */
+    private static final long FAIL_PENALTY_MS = 15_000L;
+    /** 第二轮并发竞速时最多同时试几个接口（别把第三方打爆）。 */
+    private static final int RACE_MAX = 3;
+
     /**
-     * 自动策略：手动指定优先，其余按测速缓存从快到慢；逐个尝试，失败自动换下一个。
-     * 每次尝试的耗时会写回缓存，下次排序更准。
+     * 自动策略：手动指定优先，其余按测速缓存从快到慢。
+     *
+     * 预算：整条链最多 TOTAL_BUDGET_MS（45 秒）。
+     * 第一轮只试测速最快的那一个，最多等 FIRST_ROUND_BUDGET_MS（12 秒）；
+     * 它失败后，剩下的接口并发竞速，谁先成功用谁（谁先成功就返回，其余取消）。
+     * 手动指定（manual）保持串行单接口行为，不并发。
+     *
+     * 每次尝试的耗时会写回缓存（失败写惩罚值），下次排序更准。
      */
     public static Parsed parseAuto(String text, BiliApi api, ParseConfig cfg) throws Exception {
         String platform = Platforms.detect(text);
@@ -132,8 +163,58 @@ public abstract class Provider {
             throw new Exception("识别不出平台：目前支持 B 站 / 抖音 / 快手 / 小红书 / 微博 / X / TikTok");
         }
 
+        boolean manual = "manual".equals(cfg.strategy());
+        List<Provider> ordered = orderCandidates(candidates, platform, cfg, manual);
+        long deadline = System.currentTimeMillis() + TOTAL_BUDGET_MS;
+
+        // 并发写（竞速时多个线程同时记错），所以用同步 map
+        Map<String, Exception> errors = Collections.synchronizedMap(new LinkedHashMap<String, Exception>());
+        ExecutorService pool = Executors.newFixedThreadPool(1 + RACE_MAX, new ThreadFactory() {
+            @Override
+            public Thread newThread(Runnable r) {
+                Thread t = new Thread(r, "biliparse-parse");
+                t.setDaemon(true);   // 卡在 socket 读上的线程不该拖住进程
+                return t;
+            }
+        });
+        try {
+            if (manual) {
+                // 手动指定：串行，不并发
+                for (Provider p : ordered) {
+                    long left = deadline - System.currentTimeMillis();
+                    if (left <= 0) {
+                        errors.put(p.name, timeoutError(0));
+                        break;
+                    }
+                    Parsed r = tryOne(pool, p, text, api, cfg, platform, left, errors);
+                    if (r != null) return r;
+                }
+            } else {
+                Provider first = ordered.get(0);
+                long left = deadline - System.currentTimeMillis();
+                // 只有一个接口时没有「换下一个」这条退路，直接给满预算
+                long budget = ordered.size() == 1 ? left : Math.min(FIRST_ROUND_BUDGET_MS, left);
+                Parsed r = tryOne(pool, first, text, api, cfg, platform, budget, errors);
+                if (r != null) return r;
+
+                // 第二轮：剩下的接口并发竞速，谁先成功用谁
+                List<Provider> rest = new ArrayList<>(
+                        ordered.subList(1, Math.min(ordered.size(), 1 + RACE_MAX)));
+                r = race(pool, rest, text, api, cfg, platform, deadline, errors);
+                if (r != null) return r;
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+        // 全失败时把每个接口的报错都带上，方便用户判断是链接问题、接口问题还是网络问题
+        throw buildFailure(platform, errors, deadline);
+    }
+
+    /** 候选排序：手动指定的排第一，其余按测速耗时从快到慢。 */
+    private static List<Provider> orderCandidates(List<Provider> candidates, String platform,
+                                                  ParseConfig cfg, boolean manual) {
         List<Provider> ordered = new ArrayList<>();
-        if ("manual".equals(cfg.strategy())) {
+        if (manual) {
             Provider chosen = byId(cfg.provider(platform));
             if (chosen != null && chosen.supports(platform)) ordered.add(chosen);
         }
@@ -153,7 +234,7 @@ public abstract class Provider {
         ordered.addAll(rest);
 
         // 快手有本地解析（不走第三方接口）：自动模式下永远排第一个试
-        if (!"manual".equals(cfg.strategy()) && Platforms.KUAISHOU.equals(platform)) {
+        if (!manual && Platforms.KUAISHOU.equals(platform)) {
             for (int i = 0; i < ordered.size(); i++) {
                 if ("kuaishou_local".equals(ordered.get(i).id)) {
                     ordered.add(0, ordered.remove(i));
@@ -161,24 +242,149 @@ public abstract class Provider {
                 }
             }
         }
+        return ordered;
+    }
 
-        Exception last = null;
-        for (Provider p : ordered) {
-            long started = System.currentTimeMillis();
-            try {
-                Parsed r = p.parse(text, api);
-                long ms = System.currentTimeMillis() - started;
-                cfg.recordSpeed(p.id, ms);
-                r.providerId = p.id;
-                if (Platforms.UNKNOWN.equals(r.platform)) r.platform = platform;
-                return r;
-            } catch (Exception e) {
-                last = e;
+    /**
+     * 试一个接口，最多等 budgetMs。成功返回 Parsed，失败返回 null（错误记进 errors）。
+     * 超时 / 失败都会写回测速缓存：失败用惩罚值 max(旧值, 15 秒)，让它沉底。
+     */
+    private static Parsed tryOne(ExecutorService pool, Provider p, String text, BiliApi api,
+                                 ParseConfig cfg, String platform, long budgetMs,
+                                 Map<String, Exception> errors) {
+        Future<Parsed> f = pool.submit((Callable<Parsed>) () -> {
+            long t0 = System.currentTimeMillis();
+            Parsed r = p.parse(text, api);
+            cfg.recordSpeed(p.id, System.currentTimeMillis() - t0);
+            return r;
+        });
+        try {
+            Parsed r = f.get(Math.max(1L, budgetMs), TimeUnit.MILLISECONDS);
+            if (r == null) {
+                errors.put(p.name, new Exception("接口没有返回结果"));
+                markFailed(cfg, p);
+                return null;
+            }
+            r.providerId = p.id;
+            if (Platforms.UNKNOWN.equals(r.platform)) r.platform = platform;
+            return r;
+        } catch (TimeoutException te) {
+            f.cancel(true);
+            errors.put(p.name, timeoutError(budgetMs));
+            markFailed(cfg, p);
+            return null;
+        } catch (ExecutionException ee) {
+            Throwable c = ee.getCause();
+            errors.put(p.name, c instanceof Exception ? (Exception) c : new Exception(String.valueOf(c)));
+            markFailed(cfg, p);
+            return null;
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            f.cancel(true);
+            errors.put(p.name, new Exception("解析被中断"));
+            markFailed(cfg, p);
+            return null;
+        }
+    }
+
+    /**
+     * 第二轮：并发竞速，谁先成功用谁；总预算用完就收手。
+     * 成功即返回，其余 Future 全部取消。
+     */
+    private static Parsed race(ExecutorService pool, List<Provider> rest, String text, BiliApi api,
+                               ParseConfig cfg, String platform, long deadline,
+                               Map<String, Exception> errors) throws Exception {
+        if (rest.isEmpty()) return null;
+        CompletionService<Parsed> cs = new ExecutorCompletionService<>(pool);
+        Map<Future<Parsed>, Provider> owner = new HashMap<>();
+        Parsed winner = null;
+        for (final Provider p : rest) {
+            Future<Parsed> f = cs.submit((Callable<Parsed>) () -> {
+                try {
+                    long t0 = System.currentTimeMillis();
+                    Parsed r = p.parse(text, api);
+                    cfg.recordSpeed(p.id, System.currentTimeMillis() - t0);
+                    return r;
+                } catch (Exception e) {
+                    errors.put(p.name, e);
+                    markFailed(cfg, p);
+                    throw e;
+                }
+            });
+            owner.put(f, p);
+        }
+        try {
+            while (true) {
+                long left = deadline - System.currentTimeMillis();
+                if (left <= 0) break;
+                Future<Parsed> f = cs.poll(left, TimeUnit.MILLISECONDS);
+                if (f == null) break;   // 总预算用完
+                Provider p = owner.get(f);
+                try {
+                    Parsed r = f.get();
+                    if (r != null) {
+                        r.providerId = p.id;
+                        if (Platforms.UNKNOWN.equals(r.platform)) r.platform = platform;
+                        winner = r;
+                        break;
+                    }
+                    if (p != null) errors.put(p.name, new Exception("接口没有返回结果"));
+                } catch (ExecutionException ee) {
+                    // 失败原因已经在提交任务时记进 errors 了
+                } catch (CancellationException ce) {
+                    // 被取消，忽略
+                }
+            }
+        } finally {
+            // 谁先成功谁赢，剩下的全部取消
+            for (Future<Parsed> f : owner.keySet()) f.cancel(true);
+        }
+        if (winner == null) {
+            // 没轮到的（超时 / 卡住）也补一条说明
+            for (Provider p : rest) {
+                if (!errors.containsKey(p.name)) errors.put(p.name, timeoutError(0));
             }
         }
-        // 全失败时把最后一次的报错也带上，方便用户判断是链接问题还是接口问题
-        String msg = last == null ? "未知错误" : (last.getMessage() == null ? last.toString() : last.getMessage());
-        throw new Exception("识别为「" + Platforms.label(platform) + "」，所有接口都失败了：" + msg);
+        return winner;
+    }
+
+    /** 失败退速：惩罚值 = max(旧值, 15 秒)，让坏接口沉底。 */
+    private static void markFailed(ParseConfig cfg, Provider p) {
+        try {
+            cfg.recordSpeed(p.id, Math.max(cfg.speed(p.id), FAIL_PENALTY_MS));
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static Exception timeoutError(long budgetMs) {
+        if (budgetMs <= 0) return new Exception("已超过解析总预算");
+        return new Exception("接口超时（超过 " + (budgetMs / 1000) + " 秒）");
+    }
+
+    /** 全失败时的报错：把每个接口的原因都列出来，而不是只报最后一个。 */
+    private static Exception buildFailure(String platform, Map<String, Exception> errors, long deadline) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("识别为「").append(Platforms.label(platform)).append("」，");
+        // errors 是并发写的同步 map，遍历时必须自己加锁
+        synchronized (errors) {
+            if (errors.isEmpty()) {
+                sb.append("所有接口都失败了");
+            } else {
+                sb.append("所有接口都失败了：");
+                boolean first = true;
+                for (Map.Entry<String, Exception> e : errors.entrySet()) {
+                    if (!first) sb.append("；");
+                    first = false;
+                    Exception ex = e.getValue();
+                    sb.append(e.getKey()).append("→")
+                            .append(ex.getMessage() == null ? ex.toString() : ex.getMessage());
+                }
+            }
+        }
+        if (System.currentTimeMillis() >= deadline) {
+            sb.append("（已超过 ").append(TOTAL_BUDGET_MS / 1000).append(" 秒总预算）");
+        }
+        return new Exception(sb.toString());
     }
 
     // ---------------- 工具 ----------------
@@ -187,11 +393,15 @@ public abstract class Provider {
         return URLEncoder.encode(s, "UTF-8");
     }
 
-    /** 取字段，JSON null 也当空串（Android 的 optString 会把 null 变成 "null"）。 */
+    /**
+     * 取字段，JSON null 也当空串（Android 的 optString 会把 null 变成 "null"）。
+     * 值是对象/数组时也当空：否则微博 / TikTok 这类接口会把整段 JSON 当成作者名显示出来。
+     */
     static String str(JSONObject o, String key) {
         if (o == null) return "";
         Object v = o.opt(key);
         if (v == null || v == JSONObject.NULL) return "";
+        if (v instanceof JSONObject || v instanceof JSONArray) return "";
         String s = String.valueOf(v);
         return "null".equals(s) ? "" : s;
     }
@@ -231,11 +441,18 @@ public abstract class Provider {
         return get(url, ua, null);
     }
 
+    /**
+     * 解析用的第三方接口超时：这里等的是 JSON 返回，不是大文件，
+     * 所以比通用下载短得多（原来 15s/25s，被墙时会白等 40 秒）。
+     */
+    private static final int API_CONNECT_MS = 6000;
+    private static final int API_READ_MS = 10000;
+
     static String get(String url, String ua, String referer) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
         try {
-            c.setConnectTimeout(15000);
-            c.setReadTimeout(25000);
+            c.setConnectTimeout(API_CONNECT_MS);
+            c.setReadTimeout(API_READ_MS);
             c.setRequestProperty("User-Agent", ua);
             c.setRequestProperty("Accept", "application/json, */*");
             if (referer != null) c.setRequestProperty("Referer", referer);
@@ -361,10 +578,10 @@ public abstract class Provider {
             p.cid = cidLocal;
             p.dash = dash;
             p.qualities = BiliApi.qualities(dash);
-            p.title = view.optString("title", "");
+            p.title = Net.s(view, "title");
             JSONObject owner = view.optJSONObject("owner");
-            p.author = owner == null ? "" : owner.optString("name", "");
-            p.cover = https(view.optString("pic", ""));
+            p.author = owner == null ? "" : Net.s(owner, "name");
+            p.cover = https(Net.s(view, "pic"));
             p.durationMs = view.optLong("duration", 0) * 1000;
             return p;
         }

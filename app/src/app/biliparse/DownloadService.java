@@ -24,8 +24,14 @@ public class DownloadService extends Service {
 
     public static final String EXTRA_JSON = "download_json";
 
+    /** 任务 JSON 里可选的「原始分享链接」：直链过期时用它重新解析一次拿新直链。 */
+    public static final String KEY_SRC_URL = "srcUrl";
+
     private static final int NOTIF_ID = 0x5A1;
     private static final String CHANNEL = "biliparse_download";
+
+    /** 进度通知最小间隔：太密会白白吃掉 Binder IPC（原来 80ms 一次 = 12.5 次/秒）。 */
+    private static final long NOTIFY_MIN_INTERVAL_MS = 350;
 
     /** 供 MainActivity 轮询的软件内进度。 */
     public static volatile boolean running = false;
@@ -34,6 +40,9 @@ public class DownloadService extends Service {
     public static volatile String detail = "";
 
     private ExecutorService pool;
+    /** 上一次真正发系统通知的时间；百分比没变也不重复发。 */
+    private long lastNotifyAt;
+    private int lastNotifyPct = -1;
 
     @Override
     public void onCreate() {
@@ -76,6 +85,7 @@ public class DownloadService extends Service {
             String bvid = o.optString("bvid", "");
             long cid = o.optLong("cid", 0);
             int qn = o.optInt("qn", 0);
+            String srcUrl = o.optString(KEY_SRC_URL, "");
             JSONArray images = o.optJSONArray("images");
 
             if ("images".equals(kind) && images != null && images.length() > 0) {
@@ -109,6 +119,9 @@ public class DownloadService extends Service {
                         notifyProgress(pct, stage, detail);
                 new Downloader().run(this, st, title, cb);
             } else if (!fileUrl.isEmpty()) {
+                // 抖音 / 微博这类直链几小时就过期：下载前用原始分享链接重新解析一次拿新直链
+                String fresh = refreshLink(srcUrl);
+                if (!fresh.isEmpty()) fileUrl = fresh;
                 Downloader.Progress cb = (pct, stage, detail) ->
                         notifyProgress(pct, stage, detail);
                 Downloader.runSingle(this, fileUrl, title, cb);
@@ -117,11 +130,40 @@ public class DownloadService extends Service {
             }
             notifyDone("已保存到「" + Downloader.destLabel(this) + "」");
         } catch (Throwable e) {
-            notifyFail(Net.describe(e));
+            notifyFail(describeError(e));
         } finally {
             running = false;
             stopSelf(startId);
         }
+    }
+
+    /**
+     * 直链过期（403/401/429）要明确告诉用户「重新解析一下」，别只说「下载失败」。
+     */
+    private static String describeError(Throwable e) {
+        if (e instanceof Downloader.HttpStatusException) {
+            int code = ((Downloader.HttpStatusException) e).code;
+            if (Downloader.isExpiredLink(code)) {
+                return "直链已失效（HTTP " + code + "），请回到首页重新解析后再下载";
+            }
+            return "下载失败（HTTP " + code + "）";
+        }
+        return Net.describe(e);
+    }
+
+    /**
+     * 用原始分享链接重新解析，拿一条新的直链。
+     * 解析不了就返回空串，调用方继续用旧直链（说不定还能下）。
+     */
+    private String refreshLink(String srcUrl) {
+        if (srcUrl == null || srcUrl.trim().isEmpty()) return "";
+        try {
+            app.biliparse.model.Parsed p = Engine.parseAuto(srcUrl, new Prefs(this));
+            if (p == null) return "";
+            if (p.fileUrl != null && !p.fileUrl.isEmpty()) return p.fileUrl;
+        } catch (Throwable ignored) {
+        }
+        return "";
     }
 
     /** 从 dash 里挑 mp4 视频轨 + 最高码率音频轨。 */
@@ -194,6 +236,13 @@ public class DownloadService extends Service {
         DownloadService.pct = pct;
         DownloadService.stage = stage;
         DownloadService.detail = detail == null ? "" : detail;
+        // 进度回调很密（原来 80ms 一次）：百分比没变不发、且最多 350ms 一次，
+        // 省掉大量无意义的 Binder IPC（12.5 次/秒 → 不到 3 次/秒）。
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (pct == lastNotifyPct) return;
+        if (now - lastNotifyAt < NOTIFY_MIN_INTERVAL_MS && pct < 100) return;
+        lastNotifyAt = now;
+        lastNotifyPct = pct;
         NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
         if (nm == null) return;
         Notification.Builder b = new Notification.Builder(this)

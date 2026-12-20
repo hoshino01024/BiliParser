@@ -31,6 +31,23 @@ import java.nio.ByteBuffer;
  */
 public class Downloader {
 
+    /**
+     * HTTP 状态码错误。带上状态码，调用方才能区分「直链过期（403/401/429）」和别的错。
+     */
+    public static class HttpStatusException extends Exception {
+        public final int code;
+
+        public HttpStatusException(int code, String msg) {
+            super(msg);
+            this.code = code;
+        }
+    }
+
+    /** 直链过期的典型状态码：链接过期 / 被风控 / 被限流。 */
+    public static boolean isExpiredLink(int code) {
+        return code == 401 || code == 403 || code == 429;
+    }
+
     public interface Progress {
         /** pct: 0..100，stage: 当前阶段，detail: 细节（字节数 / 剩余时间） */
         void onProgress(int pct, String stage, String detail);
@@ -39,13 +56,21 @@ public class Downloader {
     public Downloader() {
     }
 
+    /**
+     * 临时文件名后缀：并发两个下载任务时不能共用固定名，否则会互相覆盖、写出损坏的 MP4。
+     */
+    private static String uniq() {
+        return Long.toString(System.nanoTime(), 36) + "-" + Long.toString(Thread.currentThread().getId(), 36);
+    }
+
     /** 完整流程：下载两条流 → 合成 → 写入下载目录。返回可播放的 Uri。 */
     public Uri run(Context ctx, Stream stream, String baseName, Progress cb) throws Exception {
         File dir = new File(ctx.getCacheDir(), "m4s");
         if (!dir.exists() && !dir.mkdirs()) throw new Exception("无法创建临时目录");
-        File vf = new File(dir, "v.m4s");
-        File af = new File(dir, "a.m4s");
-        File out = new File(dir, "out.mp4");
+        String tag = uniq();
+        File vf = new File(dir, "v-" + tag + ".m4s");
+        File af = new File(dir, "a-" + tag + ".m4s");
+        File out = new File(dir, "out-" + tag + ".mp4");
         try {
             boolean hasAudio = stream.audioUrl != null;
             long vsize = download(stream.videoUrl, vf, 2, hasAudio ? 64 : 86, cb, "下载视频流");
@@ -88,7 +113,9 @@ public class Downloader {
             if (referer != null && !referer.isEmpty()) c.setRequestProperty("Referer", referer);
             c.setInstanceFollowRedirects(true);
             int code = c.getResponseCode();
-            if (code != 200 && code != 206) throw new Exception("下载失败（HTTP " + code + "）");
+            if (code != 200 && code != 206) {
+                throw new HttpStatusException(code, "下载失败（HTTP " + code + "）");
+            }
             long total = c.getContentLengthLong();
             in = c.getInputStream();
             raf = new java.io.RandomAccessFile(dest, "rw");
@@ -269,7 +296,7 @@ public class Downloader {
     public static Uri runSingle(Context ctx, String url, String baseName, Progress cb) throws Exception {
         File dir = new File(ctx.getCacheDir(), "m4s");
         if (!dir.exists() && !dir.mkdirs()) throw new Exception("无法创建临时目录");
-        File f = new File(dir, "dy.mp4");
+        File f = new File(dir, "single-" + uniq() + ".mp4");
         try {
             long size = downloadTo(url, f, 2, 93, cb, "下载视频",
                     Engine.refererFor(url), Engine.uaFor(url));
@@ -332,7 +359,7 @@ public class Downloader {
         try {
             int code = fetchTo(url, tmp, true);
             if (code == 403 || code == 401) code = fetchTo(url, tmp, false);
-            if (code != 200 && code != 206) throw new Exception("图片下载失败（HTTP " + code + "）");
+            if (code != 200 && code != 206) throw new HttpStatusException(code, "图片下载失败（HTTP " + code + "）");
 
             String[] kind = sniffImage(tmp, url); // {扩展名, MIME}
             String name = safeName(baseName) + "." + kind[0];
@@ -353,7 +380,7 @@ public class Downloader {
         try {
             int code = fetchTo(url, tmp, true);
             if (code == 403 || code == 401) code = fetchTo(url, tmp, false);
-            if (code != 200 && code != 206) throw new Exception("音频下载失败（HTTP " + code + "）");
+            if (code != 200 && code != 206) throw new HttpStatusException(code, "音频下载失败（HTTP " + code + "）");
 
             String[] kind = sniffAudio(tmp, url); // {扩展名, MIME}
             String name = safeName(baseName) + "." + kind[0];
