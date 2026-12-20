@@ -1,0 +1,76 @@
+# BiliParser 项目交接（更新于 2026-12-20）
+
+> 手机端「视频解析」App：多平台聚合解析 + 原生播放器 + 下载。零依赖、无 Gradle、手写 View。
+> 旧版长篇历史见 git（bili-android 已建仓，首次提交即 v2.8.7 全量）与 CHANGELOG.txt。
+
+## 一句话现状
+
+- **APK**：`/sdcard/Download/DSH-Go/BiliParser.apk`，v2.9.0 / versionCode 25，内置内核 v8，约 142KB。签名不变，覆盖安装。**含第 6 轮全部修复 + 清单签名机制。**
+- **热更内核**：`core-v8.dex`（56KB）+ 已签名的 `core.json` 已生成在 DSH-Go，**未发布**（GitHub token 已撤销，推不上去）。老用户（内置 v7）热更 v8 才生效；新包内置 v8 后 v8 热更包会被忽略。
+- **源码**：`/root/workspace/bili-android`（已 git init，main 分支，工作树 clean）；网页版 `/root/workspace/bili-parser`（2 个提交 ahead 未推送）。
+- **状态**：七轮审计覆盖全部 28 个源文件（29 减去已删的 DouyinApi）。第 6 轮「性能/内存/线程」11 条确凿问题、第 6 轮安全审计的更新链签名漏洞均已修复并重建产物。**代码侧已到头，仍未跑过真机**，等用户装一遍验证。
+
+## 环境（Android 手机上的 proot Ubuntu 24.04）
+
+- 无沙箱后端：跑命令直接申请 `danger-full-access`（workspace-write 必被拒）。
+- 无 adb / curl：探测用 `node` / `python3`；真机验证只能靠用户装 APK。
+- 手机存储在 `/sdcard`，产出统一放 `/sdcard/Download/DSH-Go/`。
+- SDK 在 `/opt/android-sdk`（build-tools 只有 x86_64 二进制，aapt2/zipalign 走 qemu 转译）。
+
+## 常用命令
+
+```bash
+bash /root/android/build.sh          # 壳 APK + update.json（版本号自动读 manifest）
+bash /root/android/build-core.sh 8   # 内核 core.dex + core.json（API_LEVEL 自动读 CoreApi.java）
+node test-publish-mock.mjs           # 发布脚本自测（在 bili-android 目录，3 场景）
+# 离线单测跑法见 /root/android/test/README.md
+```
+
+- 签名：`/root/android/bili.keystore`，口令在 `/root/android/.keystore-pass`（0600）。
+- **发布清单签名**：`/root/android/release-signing.key`（0600，私钥，**不进仓库**）；
+  公钥内置在 `ManifestSig.java` 的 `PUBKEY_B64`。build.sh / build-core.sh 生成清单后自动签名，
+  缺私钥会跳过签名并提示（此时 App 会拒绝该清单，别发布）。
+  换密钥：`bash /root/android/gen-signing-key.sh` → 把新公钥写进 ManifestSig.java → 重发所有清单。
+- 发版：改 manifest 版本（两处 build.sh 自动跟随）→ build.sh → 若改解析层则 build-core.sh 升版本 → publish-update.mjs（需 PAT）。
+  ⚠️ 清单必须带签名，App 端会验签；publish-update.mjs 已自动签名，mock 自测会检查这一点。
+
+## 架构速查
+
+```
+壳 classes.dex：Activity×5 + Downloader + DownloadService + Updater + Ui/ProgressStrip + 内置解析层(回退)
+内核 core.dex ：app.biliparse.core.CoreImpl + 复制改包的 Provider/BiliApi/KuaishouApi/Platforms/Net
+                → build-core.sh 复制列表里删/加类要同步，否则内核缺类
+数据模型      ：model/{Parsed,Quality,Stream,ProviderInfo} 壳内核共享
+Engine        ：统一入口，热更内核优先、异常回落内置；hot 字段 volatile
+```
+
+- 接口清单 13 个（2026-12 实测可用）：B站官方/BugPk 全家/星之阁/快手本地/TwitterSyn/vx/fx/fixvx/tikwm。清单与坑详见 `Provider.java` 类注释。
+- 平台识别顺序与坑（X 19 位 id 歧义、t.cn 边界等）见 `Platforms.java` 注释。
+
+## 关键调研结论（别再踩一遍）
+
+- 抖音纯 HTTP 需要 `uifid + a_bogus` 签名（VM+SM3+RC4），分享页 `_ROUTER_DATA` 已无数据 → 只能靠第三方接口（bugpk 免 key 可用）。
+- 快手 H5 `window.INIT_STATE` 可本地解析（图集/单图+音乐/视频），graphql 有 captcha。
+- vxTwitter/fixvx 必须用 bot UA（浏览器 UA 被 Cloudflare 403）；微博要解 base64 代理链 + `Referer: weibo.com`。
+- BugPk 的 `code` 在 body、HTTP 恒 200；Android `optString` 遇 JSON null 返回 "null" 字符串。
+- raw.githubusercontent.com 约 5 分钟缓存：内核文件名带版本号规避。
+- 抖音/微博直链几小时过期，必须现取现用。
+
+## 六轮工作摘要（2026-12-20）
+
+1. **审计轮 1**（四并行子代理）：UI 骨架屏错位+动画泄漏、下载临时文件污染/句柄泄漏、解析 NPE/溢出、构建链版本降级风险等 40+ 项，高/中价值全落地。
+2. **审计轮 2**：正则缓存、三处 Activity 生命周期泄漏、POST_NOTIFICATIONS 运行时申请、发布链重试/脱敏。
+3. **UI 大改**（用户六方案全选）：首页空态+解析历史、沉浸式结果卡、长按封面操作面板、5 套主题色+封面取色、动效。
+4. **盲区审计**（播放器/服务）：通知缺渠道必现丢失、retryPlain 中途冻结、缓冲纠偏回拉等修复；死代码清理（删 DouyinApi 整类等，内核 53K→50K）。
+5. **工程整理**：saveToTree 空文档残留修复、copy() 句柄泄漏修复、bili-android git init、网页版改动提交、测试脚本归档+README。
+6. **第 6 轮**（性能/内存/线程专项，通读 28 个源文件）：确凿 11 条全修——封面 LRU 没按字节计上限（竖封面 8MB/张永不淘汰）、图集缩略图按原图原尺寸解码（单张 36MB）、滚动积压几十个整图下载、首页单线程池把取流堵住 20 秒、解析无预算无取消、Surface 不 release、下载通知 80ms 一次、进度条每 250ms 新建动画器。解析层另修 optString 的 JSON null 污染（23 处）、5xx 重试、接口并发竞速 + 45 秒预算、失败接口惩罚下沉。同期证伪 8 条被点名的假设（历史记录实际限 12 条、正则已预编译、网格已复用 convertView、主线程无网络请求、下载是流式写盘等），见 `/root/workspace/audit/perf.md`。
+7. **第 6 轮安全审计**（`/root/workspace/audit/security.md`）：没找到能被外部 App 直接利用的提权漏洞（ApkProvider 路径穿越已挡、无 WebView、零日志、无过时存储权限）。真正的洞在更新链：**清单里的 sha256 和文件同源**，攻破更新源即可同时替换两者，而内核是动态执行的代码 → 等于远程代码执行后门。已改为清单数字签名（私钥只在发布机，App 内置公钥验签）+ 下载域名白名单 + 安装包 sha256 必填 + 关闭 allowBackup（解析历史含私密链接，原本会进云备份）。
+
+## 遗留事项
+
+1. **真机验证**（最重要）：UI 大改 + 本轮新改动全是静态代码没跑过——骨架屏/沉浸式头图/长按面板/主题色/历史列表、取消解析、离线提示要用户装一遍看；播放器验证中途断网恢复、下载验证完成通知弹出；解析层 optString 改动要真实接口返回验证。
+2. **未推送**：网页版 ahead 2；内核 v8 未发布（需新 PAT，用户此前撤销了 token）。**清单签名机制是新的**，第一次发布必须用带签名的清单 —— publish-update.mjs 已自动签，App 端会验签，签名对不上会直接拒绝更新。
+3. **第 6 轮遗留**：动图模式每 1.5 秒仍会下一次图（建议改用缓存缩略图）；图集大图翻页不回收旧 Bitmap（靠 GC/LRU）；`Engine.attach()` 的 DexClassLoader 仍在主线程（启动白屏几十到几百毫秒）。
+4. **24/7 分享链接**：要国内 IP 机器（GitHub 静态页跨域不通、CF Worker 跑不了 ffmpeg 且违反 ToS）。
+5. 网页版仍只支持 B 站（APK 端早已多平台）；`.cache` 113MB 可清。
+6. **待决策**：上不上 Google Play。当前形态（自更新 APK + REQUEST_INSTALL_PACKAGES + 动态加载 dex）与 Play 政策冲突，上架需改用 In-App Update 并砍掉热更内核；且 2026 年 Play 的 target API 门槛已高于 34，升级 targetSdk 要一并处理 edge-to-edge（现在用的 setStatusBarColor 在 targetSdk 35+ 下失效）。
