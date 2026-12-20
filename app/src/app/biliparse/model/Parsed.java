@@ -1,0 +1,49 @@
+package app.biliparse.model;
+
+import org.json.JSONObject;
+
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * 解析结果：视频和图文共用的模型。
+ * 放在壳里，内置解析和热更内核（core.dex）都往这里面填，界面只认这个类型。
+ */
+public final class Parsed {
+    public String platform = "unknown";
+    /** video：单个/合并视频；images：图文（小红书、抖音图集等） */
+    public String kind = "video";
+    public List<String> images = new ArrayList<>();
+    public String providerId = "";
+    public String title = "";
+    public String author = "";
+    public String cover = "";
+    public long durationMs = 0;
+    public int width = 0;
+    public int height = 0;
+
+    /** B 站官方接口：DASH 音视频分离 */
+    public String bvid = "";
+    public long cid = 0;
+    public JSONObject dash;
+    public List<Quality> qualities = new ArrayList<>();
+
+    /** 第三方接口：单个 mp4（自带音轨） */
+    public String fileUrl = "";
+
+    /** 图集自带的背景音乐（快手图集/动图作品有；没有就是空串） */
+    public String audioUrl = "";
+    /** 图集作品的作品类型，给界面决定按钮：atlas（多图）/ long（长图）/ mixed */
+    public String galleryKind = "";
+
+    /** 由哪个内核解析出来的版本号（0 = 内置） */
+    public int coreVersion = 0;
+
+    public boolean isDash() {
+        return dash != null;
+    }
+
+    public boolean isGallery() {
+        return "images".equals(kind) && !images.isEmpty();
+    }
+}

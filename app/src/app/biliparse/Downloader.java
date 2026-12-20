@@ -1,0 +1,542 @@
+package app.biliparse;
+
+import app.biliparse.model.Stream;
+
+import android.content.ContentResolver;
+import android.content.ContentValues;
+import android.content.Context;
+import android.media.MediaCodec;
+import android.media.MediaExtractor;
+import android.media.MediaFormat;
+import android.media.MediaMuxer;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Environment;
+import android.os.SystemClock;
+import android.provider.DocumentsContract;
+import android.provider.MediaStore;
+
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.ByteBuffer;
+
+/**
+ * 下载 DASH 音视频并合成为 MP4。
+ * 用 MediaExtractor + MediaMuxer 直接复制轨道，不重新编码（等价 ffmpeg -c copy）。
+ */
+public class Downloader {
+
+    public interface Progress {
+        /** pct: 0..100，stage: 当前阶段，detail: 细节（字节数 / 剩余时间） */
+        void onProgress(int pct, String stage, String detail);
+    }
+
+    public Downloader() {
+    }
+
+    /** 完整流程：下载两条流 → 合成 → 写入下载目录。返回可播放的 Uri。 */
+    public Uri run(Context ctx, Stream stream, String baseName, Progress cb) throws Exception {
+        File dir = new File(ctx.getCacheDir(), "m4s");
+        if (!dir.exists() && !dir.mkdirs()) throw new Exception("无法创建临时目录");
+        File vf = new File(dir, "v.m4s");
+        File af = new File(dir, "a.m4s");
+        File out = new File(dir, "out.mp4");
+        try {
+            boolean hasAudio = stream.audioUrl != null;
+            long vsize = download(stream.videoUrl, vf, 2, hasAudio ? 64 : 86, cb, "下载视频流");
+            long asize = 0;
+            if (hasAudio) {
+                asize = download(stream.audioUrl, af, 66, 22, cb, "下载音频流");
+            }
+            merge(vf, hasAudio ? af : null, out, cb);
+            cb.onProgress(97, "写入下载目录", fmt(vsize + asize) + " · 请稍候");
+            Uri uri = save(ctx, out, baseName);
+            cb.onProgress(100, "完成", fmt(vsize + asize) + " · 已保存到「" + destLabel(ctx) + "」");
+            return uri;
+        } finally {
+            vf.delete();
+            af.delete();
+            out.delete();
+        }
+    }
+
+    private long download(String url, File dest, int basePct, int spanPct, Progress cb, String stage) throws Exception {
+        return downloadTo(url, dest, basePct, spanPct, cb, stage,
+                "https://www.bilibili.com/", BiliApi.UA);
+    }
+
+    private static long downloadTo(String url, File dest, int basePct, int spanPct, Progress cb,
+                                   String stage, String referer, String ua) throws Exception {
+        url = Provider.https(url); // targetSdk 34 默认禁明文，http 直链会被系统拦截
+        // 不做断点续传：缓存临时文件只服务当前这一次下载，进程被杀后残留的半截文件
+        // 若被下次「另一个视频」续传，会静默拼出损坏的 MP4。缓存文件本就不该跨任务复用。
+        if (dest.exists() && !dest.delete()) {
+            throw new Exception("无法清理旧的临时文件");
+        }
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        InputStream in = null;
+        java.io.RandomAccessFile raf = null;
+        try {
+            c.setConnectTimeout(15000);
+            c.setReadTimeout(30000);
+            c.setRequestProperty("User-Agent", ua);
+            if (referer != null && !referer.isEmpty()) c.setRequestProperty("Referer", referer);
+            c.setInstanceFollowRedirects(true);
+            int code = c.getResponseCode();
+            if (code != 200 && code != 206) throw new Exception("下载失败（HTTP " + code + "）");
+            long total = c.getContentLengthLong();
+            in = c.getInputStream();
+            raf = new java.io.RandomAccessFile(dest, "rw");
+            byte[] buf = new byte[65536];
+            long done = 0;
+            long lastTick = 0;
+            long lastDone = 0;
+            int lastPct = -1;
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                raf.write(buf, 0, n);
+                done += n;
+                long now = SystemClock.elapsedRealtime();
+                if (total > 0) {
+                    int pct = basePct + (int) (spanPct * done / total);
+                    if (pct != lastPct && now - lastTick >= 80) {
+                        lastPct = pct;
+                        long elapsed = now - lastTick;
+                        lastTick = now;
+                        cb.onProgress(pct, stage, fmt(done) + " / " + fmt(total)
+                                + speedBetween(lastDone, done, elapsed));
+                    }
+                } else if (now - lastTick >= 400) {
+                    long elapsed = now - lastTick;
+                    lastTick = now;
+                    cb.onProgress(basePct, stage, "已下载 " + fmt(done) + speedBetween(lastDone, done, elapsed));
+                }
+                lastDone = done;
+            }
+            if (total > 0) cb.onProgress(basePct + spanPct, stage, fmt(done) + " / " + fmt(total));
+            return done;
+        } finally {
+            if (raf != null) try { raf.close(); } catch (Exception ignored) { }
+            if (in != null) try { in.close(); } catch (Exception ignored) { }
+            c.disconnect();
+        }
+    }
+
+    /** 区间下载速度：不足 0.5 秒不猜，避免数字乱跳。 */
+    private static String speedBetween(long from, long to, long ms) {
+        if (ms < 500) return "";
+        long bps = (to - from) * 1000 / ms;
+        if (bps <= 0) return "";
+        if (bps >= 1024 * 1024) {
+            return " · " + String.format(java.util.Locale.US, "%.1f MB/s", bps / 1048576.0);
+        }
+        return " · " + (bps / 1024) + " KB/s";
+    }
+
+    private static String fmt(long b) {
+        if (b >= 1073741824L) return String.format(java.util.Locale.US, "%.1f GB", b / 1073741824.0);
+        return String.format(java.util.Locale.US, "%.1f MB", b / 1048576.0);
+    }
+
+    private void merge(File vf, File af, File out, Progress cb) throws Exception {
+        MediaExtractor vx = new MediaExtractor();
+        MediaExtractor ax = null;
+        MediaMuxer mux = null;
+        long started = SystemClock.elapsedRealtime();
+        try {
+            vx.setDataSource(vf.getAbsolutePath());
+            int vTrack = firstTrack(vx, "video/");
+            if (vTrack < 0) throw new Exception("视频流解析失败");
+            MediaFormat vFormat = vx.getTrackFormat(vTrack);
+
+            int aTrackAll = -1;
+            MediaFormat aFormat = null;
+            if (af != null && af.exists()) {
+                ax = new MediaExtractor();
+                ax.setDataSource(af.getAbsolutePath());
+                aTrackAll = firstTrack(ax, "audio/");
+                if (aTrackAll >= 0) aFormat = ax.getTrackFormat(aTrackAll);
+            }
+
+            long vDur = vFormat.containsKey(MediaFormat.KEY_DURATION) ? vFormat.getLong(MediaFormat.KEY_DURATION) : 0;
+            long aDur = aFormat != null && aFormat.containsKey(MediaFormat.KEY_DURATION)
+                    ? aFormat.getLong(MediaFormat.KEY_DURATION) : 0;
+            final long durUs = Math.max(vDur, aDur);
+
+            mux = new MediaMuxer(out.getAbsolutePath(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
+            int vOut = mux.addTrack(vFormat);
+            int aOut = aFormat != null ? mux.addTrack(aFormat) : -1;
+            mux.start();
+
+            vx.selectTrack(vTrack);
+            if (ax != null && aTrackAll >= 0) ax.selectTrack(aTrackAll);
+
+            cb.onProgress(88, "合并音视频", "0:00" + (durUs > 0 ? " / " + fmtDur(durUs / 1000000) : ""));
+
+            MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+            ByteBuffer buf = ByteBuffer.allocateDirect(2 * 1024 * 1024);
+
+            long vUs = 0, aUs = 0;
+            // MediaMuxer 要求每轨时间戳非递减；含 B 帧时原始 PTS 可能乱序，钳制到上一帧 +1 兜底
+            long lastVideoPts = -1, lastAudioPts = -1;
+            boolean vDone = false, aDone = (ax == null);
+            int written = 0;
+
+            while (!vDone || !aDone) {
+                boolean takeVideo;
+                if (vDone) takeVideo = false;
+                else if (aDone) takeVideo = true;
+                else takeVideo = vUs <= aUs;
+
+                if (takeVideo) {
+                    buf.clear();
+                    int sz = vx.readSampleData(buf, 0);
+                    if (sz < 0) { vDone = true; continue; }
+                    info.offset = 0;
+                    info.size = sz;
+                    long pts = vx.getSampleTime();
+                    if (pts <= lastVideoPts) pts = lastVideoPts + 1; // 钳制保证单调
+                    lastVideoPts = pts;
+                    info.presentationTimeUs = pts;
+                    info.flags = vx.getSampleFlags() == MediaExtractor.SAMPLE_FLAG_SYNC ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0;
+                    mux.writeSampleData(vOut, buf, info);
+                    vUs = vx.getSampleTime();
+                    vx.advance();
+                } else {
+                    buf.clear();
+                    int sz = ax.readSampleData(buf, 0);
+                    if (sz < 0) { aDone = true; continue; }
+                    info.offset = 0;
+                    info.size = sz;
+                    long pts = ax.getSampleTime();
+                    if (pts <= lastAudioPts) pts = lastAudioPts + 1;
+                    lastAudioPts = pts;
+                    info.presentationTimeUs = pts;
+                    info.flags = 0;
+                    mux.writeSampleData(aOut, buf, info);
+                    aUs = ax.getSampleTime();
+                    ax.advance();
+                }
+                written++;
+                if (written % 60 == 0) {
+                    long pos = Math.max(vUs, aUs);
+                    if (durUs > 0) {
+                        int pct = 88 + (int) (9 * Math.min(pos, durUs) / durUs);
+                        cb.onProgress(pct, "合并音视频", fmtDur(pos / 1000000) + " / " + fmtDur(durUs / 1000000) + eta(started, pos, durUs));
+                    } else {
+                        cb.onProgress(92, "合并音视频", "已写入 " + written + " 帧");
+                    }
+                }
+            }
+            cb.onProgress(96, "合并音视频", "收尾…");
+        } finally {
+            try { if (mux != null) { mux.stop(); mux.release(); } } catch (Exception ignored) { }
+            try { vx.release(); } catch (Exception ignored) { }
+            try { if (ax != null) ax.release(); } catch (Exception ignored) { }
+        }
+    }
+
+    /** 按已用时间线性外推剩余时间；样本少时不猜。 */
+    private static String eta(long startedMs, long posUs, long durUs) {
+        long elapsed = SystemClock.elapsedRealtime() - startedMs;
+        if (posUs <= 0 || elapsed < 700) return "";
+        long remainSec = (long) ((double) elapsed * (durUs - posUs) / posUs / 1000.0);
+        if (remainSec <= 0) return " · 即将完成";
+        if (remainSec > 3600) remainSec = 3600;
+        return " · 剩约 " + remainSec + " 秒";
+    }
+
+    private static String fmtDur(long sec) {
+        long m = sec / 60, s2 = sec % 60;
+        return m + (s2 < 10 ? ":0" : ":") + s2;
+    }
+
+    private int firstTrack(MediaExtractor ex, String prefix) {
+        for (int i = 0; i < ex.getTrackCount(); i++) {
+            MediaFormat f = ex.getTrackFormat(i);
+            String mime = f.getString(MediaFormat.KEY_MIME);
+            if (mime != null && mime.startsWith(prefix)) return i;
+        }
+        return -1;
+    }
+
+    /** 抖音这类单文件 mp4：直接下、直接存，不需要合并音轨。 */
+    public static Uri runSingle(Context ctx, String url, String baseName, Progress cb) throws Exception {
+        File dir = new File(ctx.getCacheDir(), "m4s");
+        if (!dir.exists() && !dir.mkdirs()) throw new Exception("无法创建临时目录");
+        File f = new File(dir, "dy.mp4");
+        try {
+            long size = downloadTo(url, f, 2, 93, cb, "下载视频",
+                    Engine.refererFor(url), Engine.uaFor(url));
+            cb.onProgress(97, "写入下载目录", fmt(size) + " · 请稍候");
+            Uri uri = save(ctx, f, baseName);
+            cb.onProgress(100, "完成", fmt(size) + " · 已保存到「" + destLabel(ctx) + "」");
+            return uri;
+        } finally {
+            f.delete();
+        }
+    }
+
+    /** 用户选过文件夹就存那儿；返回 null 表示没选或写入失败，回退默认目录。 */
+    private static Uri saveToTree(Context ctx, File src, String name, String mime) {
+        String tree = Prefs.get(ctx).downloadTree();
+        if (tree.isEmpty()) return null;
+        Uri target = null;
+        try {
+            Uri treeUri = Uri.parse(tree);
+            ContentResolver cr = ctx.getContentResolver();
+            String docId = DocumentsContract.getTreeDocumentId(treeUri);
+            Uri parent = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId);
+            target = DocumentsContract.createDocument(cr, parent, mime, name);
+            if (target == null) return null;
+            OutputStream os = cr.openOutputStream(target);
+            copy(src, os);
+            return target;
+        } catch (Exception e) {
+            // 写入失败（磁盘满等）会留下一个空文档，删掉再回退默认目录
+            if (target != null) {
+                try {
+                    DocumentsContract.deleteDocument(ctx.getContentResolver(), target);
+                } catch (Exception ignored) {
+                }
+            }
+            return null;
+        }
+    }
+
+    static String destLabel(Context ctx) {
+        String tree = Prefs.get(ctx).downloadTree();
+        if (tree.isEmpty()) return "下载/BiliParser";
+        try {
+            String id = DocumentsContract.getTreeDocumentId(Uri.parse(tree));
+            int colon = id.indexOf(':');
+            String path = colon >= 0 ? id.substring(colon + 1) : id;
+            return path.isEmpty() ? "所选文件夹" : path;
+        } catch (Exception e) {
+            return "所选文件夹";
+        }
+    }
+
+    /**
+     * 下载封面 / 图文原图，存进「下载/BiliParser」或用户选的目录。
+     * 扩展名和 MIME 按文件头判（小红书图文常是 webp，不能一律写 .jpg）。
+     */
+    public static Uri saveImage(Context ctx, String url, String baseName) throws Exception {
+        // 临时文件名带随机后缀：图文批量保存和封面下载可能前后脚跑，避免互相覆盖
+        File tmp = new File(ctx.getCacheDir(), "img_" + System.nanoTime() + ".tmp");
+        try {
+            int code = fetchTo(url, tmp, true);
+            if (code == 403 || code == 401) code = fetchTo(url, tmp, false);
+            if (code != 200 && code != 206) throw new Exception("图片下载失败（HTTP " + code + "）");
+
+            String[] kind = sniffImage(tmp, url); // {扩展名, MIME}
+            String name = safeName(baseName) + "." + kind[0];
+            Uri custom = saveToTree(ctx, tmp, name, kind[1]);
+            if (custom != null) return custom;
+            return saveToDownloads(ctx, tmp, name, kind[1]);
+        } finally {
+            tmp.delete();
+        }
+    }
+
+    /**
+     * 保存图集背景音乐（快手图集/动图的 m4a）。
+     * 存到「下载/BiliParser」，扩展名按文件头判（m4a / mp3 / ogg）。
+     */
+    public static Uri saveAudio(Context ctx, String url, String baseName) throws Exception {
+        File tmp = new File(ctx.getCacheDir(), "aud_" + System.nanoTime() + ".tmp");
+        try {
+            int code = fetchTo(url, tmp, true);
+            if (code == 403 || code == 401) code = fetchTo(url, tmp, false);
+            if (code != 200 && code != 206) throw new Exception("音频下载失败（HTTP " + code + "）");
+
+            String[] kind = sniffAudio(tmp, url); // {扩展名, MIME}
+            String name = safeName(baseName) + "." + kind[0];
+            Uri custom = saveToTree(ctx, tmp, name, kind[1]);
+            if (custom != null) return custom;
+            return saveToDownloads(ctx, tmp, name, kind[1]);
+        } finally {
+            tmp.delete();
+        }
+    }
+
+    /** 按文件头判音频格式，返回 {扩展名, MIME}。 */
+    static String[] sniffAudio(File f, String url) {
+        byte[] h = new byte[16];
+        int n = 0;
+        try {
+            FileInputStream in = new FileInputStream(f);
+            try {
+                n = in.read(h);
+            } finally {
+                in.close();
+            }
+        } catch (Exception ignored) {
+        }
+        if (n >= 12 && h[4] == 'f' && h[5] == 't' && h[6] == 'y' && h[7] == 'p') {
+            return new String[]{"m4a", "audio/mp4"};
+        }
+        if (n >= 3 && h[0] == 'I' && h[1] == 'D' && h[2] == '3') {
+            return new String[]{"mp3", "audio/mpeg"};
+        }
+        if (n >= 2 && (h[0] & 0xFF) == 0xFF && (h[1] & 0xE0) == 0xE0) {
+            return new String[]{"mp3", "audio/mpeg"};
+        }
+        if (n >= 4 && h[0] == 'O' && h[1] == 'g' && h[2] == 'g' && h[3] == 'S') {
+            return new String[]{"ogg", "audio/ogg"};
+        }
+        if (n >= 4 && h[0] == 'R' && h[1] == 'I' && h[2] == 'F' && h[3] == 'F') {
+            return new String[]{"wav", "audio/wav"};
+        }
+        String u = url == null ? "" : url.toLowerCase(java.util.Locale.US);
+        int q = u.indexOf('?');
+        if (q >= 0) u = u.substring(0, q);
+        if (u.endsWith(".mp3")) return new String[]{"mp3", "audio/mpeg"};
+        if (u.endsWith(".ogg")) return new String[]{"ogg", "audio/ogg"};
+        if (u.endsWith(".wav")) return new String[]{"wav", "audio/wav"};
+        return new String[]{"m4a", "audio/mp4"};
+    }
+
+    /**
+     * 按文件头判图片真实格式，返回 {扩展名, MIME}。
+     * 判不出来时看 URL 后缀，最后退回 jpg（保证相册能打开）。
+     */
+    static String[] sniffImage(File f, String url) {
+        byte[] h = new byte[16];
+        int n = 0;
+        try {
+            FileInputStream in = new FileInputStream(f);
+            try {
+                n = in.read(h);
+            } finally {
+                in.close();
+            }
+        } catch (Exception ignored) {
+        }
+        if (n >= 3 && (h[0] & 0xFF) == 0xFF && (h[1] & 0xFF) == 0xD8 && (h[2] & 0xFF) == 0xFF) {
+            return new String[]{"jpg", "image/jpeg"};
+        }
+        if (n >= 4 && (h[0] & 0xFF) == 0x89 && h[1] == 'P' && h[2] == 'N' && h[3] == 'G') {
+            return new String[]{"png", "image/png"};
+        }
+        if (n >= 4 && h[0] == 'G' && h[1] == 'I' && h[2] == 'F' && h[3] == '8') {
+            return new String[]{"gif", "image/gif"};
+        }
+        if (n >= 12 && h[0] == 'R' && h[1] == 'I' && h[2] == 'F' && h[3] == 'F'
+                && h[8] == 'W' && h[9] == 'E' && h[10] == 'B' && h[11] == 'P') {
+            return new String[]{"webp", "image/webp"};
+        }
+        if (n >= 12 && h[4] == 'f' && h[5] == 't' && h[6] == 'y' && h[7] == 'p') {
+            String brand = new String(h, 8, 4); // ASCII 品牌码，平台默认字符集足够
+            if (brand.startsWith("avi")) return new String[]{"avif", "image/avif"};
+            if (brand.startsWith("hei") || brand.startsWith("hev")
+                    || brand.startsWith("mif1") || brand.startsWith("msf1")) {
+                return new String[]{"heic", "image/heic"};
+            }
+        }
+        if (n >= 2 && h[0] == 'B' && h[1] == 'M') {
+            return new String[]{"bmp", "image/bmp"};
+        }
+        // 文件头不认识：按 URL 后缀兜底（接口有时候直接给带后缀的原图地址）
+        String u = url == null ? "" : url.toLowerCase(java.util.Locale.US);
+        int q = u.indexOf('?');
+        if (q >= 0) u = u.substring(0, q);
+        if (u.endsWith(".png")) return new String[]{"png", "image/png"};
+        if (u.endsWith(".webp")) return new String[]{"webp", "image/webp"};
+        if (u.endsWith(".gif")) return new String[]{"gif", "image/gif"};
+        if (u.endsWith(".jpeg") || u.endsWith(".jpg")) return new String[]{"jpg", "image/jpeg"};
+        return new String[]{"jpg", "image/jpeg"};
+    }
+
+    private static int fetchTo(String url, File dest, boolean withReferer) throws Exception {
+        url = Provider.https(url); // 同上：http 在 targetSdk 34 会被拦截
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        try {
+            c.setConnectTimeout(15000);
+            c.setReadTimeout(30000);
+            c.setRequestProperty("User-Agent", Engine.uaFor(url));
+            String ref = withReferer ? Engine.refererFor(url) : null;
+            if (ref != null) c.setRequestProperty("Referer", ref);
+            c.setInstanceFollowRedirects(true);
+            int code = c.getResponseCode();
+            if (code != 200 && code != 206) return code;
+            InputStream in = c.getInputStream();
+            FileOutputStream fos = new FileOutputStream(dest);
+            byte[] buf = new byte[65536];
+            int n;
+            while ((n = in.read(buf)) > 0) fos.write(buf, 0, n);
+            fos.close();
+            in.close();
+            return code;
+        } finally {
+            c.disconnect();
+        }
+    }
+
+    private static Uri save(Context ctx, File src, String baseName) throws Exception {
+        String name = safeName(baseName) + ".mp4";
+        Uri custom = saveToTree(ctx, src, name, "video/mp4");
+        if (custom != null) return custom;
+        return saveToDownloads(ctx, src, name, "video/mp4");
+    }
+
+    /**
+     * 把临时文件写进 MediaStore.Downloads（API 29+）。失败时删除 pending 条目，避免不可见的孤儿占空间。
+     * 调用方应先尝试 saveToTree（自定义目录），失败/未选才走这里。
+     */
+    private static Uri saveToDownloads(Context ctx, File src, String name, String mime) throws Exception {
+        if (Build.VERSION.SDK_INT >= 29) {
+            ContentValues cv = new ContentValues();
+            cv.put(MediaStore.Downloads.DISPLAY_NAME, name);
+            cv.put(MediaStore.Downloads.MIME_TYPE, mime);
+            cv.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/BiliParser");
+            cv.put(MediaStore.Downloads.IS_PENDING, 1);
+            ContentResolver cr = ctx.getContentResolver();
+            Uri uri = cr.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+            if (uri == null) throw new Exception("无法写入下载目录");
+            try {
+                OutputStream os = cr.openOutputStream(uri);
+                copy(src, os);
+            } catch (Exception e) {
+                try { cr.delete(uri, null, null); } catch (Exception ignored) { }
+                throw e;
+            }
+            cv.clear();
+            cv.put(MediaStore.Downloads.IS_PENDING, 0);
+            cr.update(uri, cv, null, null);
+            return uri;
+        }
+        File dir = new File(ctx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "BiliParser");
+        if (dir == null || (!dir.exists() && !dir.mkdirs())) throw new Exception("无法创建下载目录");
+        File dst = new File(dir, name);
+        FileOutputStream fos = new FileOutputStream(dst);
+        copy(src, fos);
+        return Uri.fromFile(dst);
+    }
+
+    private static void copy(File src, OutputStream os) throws Exception {
+        // in 构造也可能失败；全部纳入 finally，避免异常路径上句柄泄漏
+        FileInputStream in = null;
+        try {
+            in = new FileInputStream(src);
+            byte[] buf = new byte[65536];
+            int n;
+            while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
+        } finally {
+            if (in != null) try { in.close(); } catch (Exception ignored) { }
+            try { os.close(); } catch (Exception ignored) { }
+        }
+    }
+
+    private static String safeName(String s) {
+        String t = s == null ? "bilibili" : s;
+        t = t.replaceAll("[\\\\/:*?\"<>|\\r\\n]", "_");
+        if (t.length() > 80) t = t.substring(0, 80);
+        return t;
+    }
+}

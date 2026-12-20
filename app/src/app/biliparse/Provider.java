@@ -1,0 +1,979 @@
+package app.biliparse;
+
+import app.biliparse.model.Parsed;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.net.URLEncoder;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Locale;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/**
+ * 解析接口抽象：一个接口可以支持多个平台，统一产出 {@link Parsed}。
+ * 上层只关心是 DASH（需要合并）、单文件 mp4，还是图文。
+ *
+ * 现有接口（2026-11-29 手机网络实测）：
+ * - B 站官方     DASH 全画质（需合并）
+ * - BugPk B 站   单 mp4 1080
+ * - BugPk 抖音    单 mp4 原画 / 图集 / 实况
+ * - 星之阁 抖音   720p 兜底
+ * - BugPk 快手    单 mp4 / 图集
+ * - BugPk 小红书  图文 images[] / 视频
+ * - BugPk 微博    原链 + weibo Referer（代理链国内不通，已解包）
+ * - vxTwitter    X / 推特（国内可用）
+ * - fxTwitter    X 兜底（部分网络不可达）
+ * - tikwm        TikTok 免 key（视频 CDN 国内多不通）
+ */
+public abstract class Provider {
+
+    // 预编译高频正则（链接提取在解析路径上反复调用）
+    static final Pattern RE_URL = Pattern.compile("https?://[^\\s，。、\"']+");
+    static final Pattern RE_BV = Pattern.compile("BV[0-9A-Za-z]{10}");
+    static final Pattern RE_ID19 = Pattern.compile("\\b(\\d{19})\\b");
+    static final Pattern RE_TWEET = Pattern.compile("(?:twitter|x)\\.com/([^/\\s]+)/status/(\\d+)");
+
+    public final String id;
+    public final String name;
+    /** 支持的平台 key，可以是多个；"*" 表示任意平台（聚合接口）。 */
+    public final List<String> platforms;
+
+    protected Provider(String id, String name, String... platforms) {
+        this.id = id;
+        this.name = name;
+        this.platforms = new ArrayList<>();
+        for (String p : platforms) this.platforms.add(p);
+    }
+
+    public boolean supports(String platform) {
+        return platforms.contains("*") || platforms.contains(platform);
+    }
+
+    public String platformLabel() {
+        StringBuilder sb = new StringBuilder();
+        for (String p : platforms) {
+            if ("*".equals(p)) return "全平台";
+            if (sb.length() > 0) sb.append("/");
+            sb.append(Platforms.label(p));
+        }
+        return sb.toString();
+    }
+
+    public abstract Parsed parse(String text, BiliApi api) throws Exception;
+
+    /** 返回毫秒耗时；失败抛异常。 */
+    public abstract long test(BiliApi api) throws Exception;
+
+    // ---------------- 注册表 ----------------
+
+    private static final List<Provider> ALL = new ArrayList<>();
+
+    static {
+        ALL.add(new BiliOfficial());
+        ALL.add(new Bugpk("bili"));
+        ALL.add(new Bugpk("douyin"));
+        ALL.add(new XingzhigeDouyin());
+        ALL.add(new KuaishouLocal());
+        ALL.add(new BugpkKuaishou());
+        ALL.add(new BugpkXhs());
+        ALL.add(new BugpkWeibo());
+        ALL.add(new TwitterSyn());
+        ALL.add(new Twitter("vx", "vxTwitter", "https://api.vxtwitter.com/"));
+        ALL.add(new Twitter("fx", "fxTwitter", "https://api.fxtwitter.com/"));
+        ALL.add(new Twitter("fixvx", "fixvx X", "https://api.fixvx.com/"));
+        ALL.add(new Tikwm());
+    }
+
+    public static List<Provider> all() {
+        return new ArrayList<>(ALL);
+    }
+
+    public static List<String> ids() {
+        List<String> out = new ArrayList<>();
+        for (Provider p : ALL) out.add(p.id);
+        return out;
+    }
+
+    public static Provider byId(String id) {
+        for (Provider p : ALL) if (p.id.equals(id)) return p;
+        return null;
+    }
+
+    public static List<Provider> forPlatform(String platform) {
+        List<Provider> out = new ArrayList<>();
+        for (Provider p : ALL) if (p.supports(platform)) out.add(p);
+        return out;
+    }
+
+    public static String platformOf(String text) {
+        return Platforms.detect(text);
+    }
+
+    /**
+     * 自动策略：手动指定优先，其余按测速缓存从快到慢；逐个尝试，失败自动换下一个。
+     * 每次尝试的耗时会写回缓存，下次排序更准。
+     */
+    public static Parsed parseAuto(String text, BiliApi api, ParseConfig cfg) throws Exception {
+        String platform = Platforms.detect(text);
+        if (Platforms.YOUTUBE.equals(platform) || Platforms.INSTAGRAM.equals(platform)) {
+            throw new Exception(Platforms.label(platform) + " 国内直连不可用（CDN 被墙），暂不支持");
+        }
+        List<Provider> candidates = forPlatform(platform);
+        if (candidates.isEmpty()) {
+            throw new Exception("识别不出平台：目前支持 B 站 / 抖音 / 快手 / 小红书 / 微博 / X / TikTok");
+        }
+
+        List<Provider> ordered = new ArrayList<>();
+        if ("manual".equals(cfg.strategy())) {
+            Provider chosen = byId(cfg.provider(platform));
+            if (chosen != null && chosen.supports(platform)) ordered.add(chosen);
+        }
+        List<Provider> rest = new ArrayList<>(candidates);
+        rest.removeAll(ordered);
+        Collections.sort(rest, new Comparator<Provider>() {
+            @Override
+            public int compare(Provider a, Provider b) {
+                long sa = cfg.speed(a.id);
+                long sb = cfg.speed(b.id);
+                if (sa <= 0 && sb <= 0) return 0;
+                if (sa <= 0) return 1;
+                if (sb <= 0) return -1;
+                return Long.compare(sa, sb);
+            }
+        });
+        ordered.addAll(rest);
+
+        // 快手有本地解析（不走第三方接口）：自动模式下永远排第一个试
+        if (!"manual".equals(cfg.strategy()) && Platforms.KUAISHOU.equals(platform)) {
+            for (int i = 0; i < ordered.size(); i++) {
+                if ("kuaishou_local".equals(ordered.get(i).id)) {
+                    ordered.add(0, ordered.remove(i));
+                    break;
+                }
+            }
+        }
+
+        Exception last = null;
+        for (Provider p : ordered) {
+            long started = System.currentTimeMillis();
+            try {
+                Parsed r = p.parse(text, api);
+                long ms = System.currentTimeMillis() - started;
+                cfg.recordSpeed(p.id, ms);
+                r.providerId = p.id;
+                if (Platforms.UNKNOWN.equals(r.platform)) r.platform = platform;
+                return r;
+            } catch (Exception e) {
+                last = e;
+            }
+        }
+        // 全失败时把最后一次的报错也带上，方便用户判断是链接问题还是接口问题
+        String msg = last == null ? "未知错误" : (last.getMessage() == null ? last.toString() : last.getMessage());
+        throw new Exception("识别为「" + Platforms.label(platform) + "」，所有接口都失败了：" + msg);
+    }
+
+    // ---------------- 工具 ----------------
+
+    static String enc(String s) throws Exception {
+        return URLEncoder.encode(s, "UTF-8");
+    }
+
+    /** 取字段，JSON null 也当空串（Android 的 optString 会把 null 变成 "null"）。 */
+    static String str(JSONObject o, String key) {
+        if (o == null) return "";
+        Object v = o.opt(key);
+        if (v == null || v == JSONObject.NULL) return "";
+        String s = String.valueOf(v);
+        return "null".equals(s) ? "" : s;
+    }
+
+    static long num(JSONObject o, String key) {
+        if (o == null) return 0;
+        Object v = o.opt(key);
+        if (v instanceof Number) return ((Number) v).longValue();
+        try {
+            return Long.parseLong(String.valueOf(v));
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
+    static List<String> strings(JSONArray a) {
+        List<String> out = new ArrayList<>();
+        if (a == null) return out;
+        for (int i = 0; i < a.length(); i++) {
+            Object v = a.opt(i);
+            if (v instanceof String) {
+                String s = (String) v;
+                if (s.startsWith("http")) out.add(s);
+            }
+        }
+        return out;
+    }
+
+    static String https(String url) {
+        if (url == null) return "";
+        if (url.startsWith("//")) return "https:" + url;
+        if (url.startsWith("http://")) return "https://" + url.substring(7);
+        return url;
+    }
+
+    static String get(String url, String ua) throws Exception {
+        return get(url, ua, null);
+    }
+
+    static String get(String url, String ua, String referer) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        try {
+            c.setConnectTimeout(15000);
+            c.setReadTimeout(25000);
+            c.setRequestProperty("User-Agent", ua);
+            c.setRequestProperty("Accept", "application/json, */*");
+            if (referer != null) c.setRequestProperty("Referer", referer);
+            c.setInstanceFollowRedirects(true);
+            int code = c.getResponseCode();
+            InputStream in = code >= 400 ? c.getErrorStream() : c.getInputStream();
+            if (in == null) throw new Exception("HTTP " + code);
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            byte[] buf = new byte[16384];
+            int n;
+            while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+            in.close();
+            String body = new String(bos.toByteArray(), "UTF-8").trim();
+            if (body.isEmpty()) throw new Exception("HTTP " + code + " 空响应");
+            return body;
+        } finally {
+            c.disconnect();
+        }
+    }
+
+    /**
+     * 取 JSON，带重试。鉴权拦截/限流通常返回 200 的 HTML 页面或 Cloudflare 挑战页，
+     * 所以除了异常，「不是 JSON」也算失败；每次失败间隔 400ms 再试。
+     */
+    static JSONObject getJson(String url, String ua, int tries) throws Exception {
+        Exception last = null;
+        for (int i = 0; i < Math.max(1, tries); i++) {
+            try {
+                String body = get(url, ua, null);
+                String t = body.trim();
+                if (t.startsWith("<")) throw new Exception("接口返回网页（被拦截或限流）");
+                return new JSONObject(t);
+            } catch (Exception e) {
+                last = e;
+                if (i + 1 < tries) {
+                    try {
+                        Thread.sleep(400);
+                    } catch (InterruptedException ie) {
+                        break;
+                    }
+                }
+            }
+        }
+        throw last == null ? new Exception("接口无响应") : last;
+    }
+
+    static String firstLink(String text) {
+        String link = Platforms.firstLink(text);
+        return link == null ? (text == null ? "" : text.trim()) : link;
+    }
+
+    /** 跟随短链跳转（小红书 xhslink、微博 t.cn 这类要落到带参数的完整地址）。 */
+    static String resolveRedirect(String url, String ua) {
+        String cur = url;
+        try {
+            for (int i = 0; i < 5; i++) {
+                HttpURLConnection c = (HttpURLConnection) new URL(cur).openConnection();
+                c.setInstanceFollowRedirects(false);
+                c.setRequestProperty("User-Agent", ua);
+                c.setConnectTimeout(8000);
+                c.setReadTimeout(8000);
+                int code = c.getResponseCode();
+                String loc = c.getHeaderField("Location");
+                c.disconnect();
+                if (loc == null || (code != 301 && code != 302 && code != 303 && code != 307 && code != 308)) {
+                    return cur;
+                }
+                cur = new URL(new URL(cur), loc).toString();
+            }
+        } catch (Exception ignored) {
+        }
+        return cur;
+    }
+
+    static String biliLink(String text) {
+        Matcher m = RE_URL.matcher(text == null ? "" : text);
+        while (m.find()) {
+            String u = m.group();
+            if (u.contains("bilibili.com") || u.contains("b23.tv")) return u;
+        }
+        Matcher bv = RE_BV.matcher(text == null ? "" : text);
+        if (bv.find()) return "https://www.bilibili.com/video/" + bv.group();
+        return text == null ? "" : text.trim();
+    }
+
+    static String douyinLink(String text) {
+        Matcher m = RE_URL.matcher(text == null ? "" : text);
+        while (m.find()) {
+            String u = m.group();
+            if (u.contains("douyin.com")) return u;
+        }
+        Matcher id = RE_ID19.matcher(text == null ? "" : text);
+        if (id.find()) return "https://www.douyin.com/video/" + id.group(1);
+        return text == null ? "" : text.trim();
+    }
+
+    // ---------------- 具体接口 ----------------
+
+    /** B 站官方：画质最全，DASH 需要合并。 */
+    static class BiliOfficial extends Provider {
+        BiliOfficial() {
+            super("bili_official", "B 站官方", "bili");
+        }
+
+        @Override
+        public Parsed parse(String text, BiliApi api) throws Exception {
+            BiliApi.Resolved r = api.parseInput(text);
+            JSONObject view = api.getView(r.bvid);
+            JSONArray pages = view.optJSONArray("pages");
+            long cidLocal = view.optLong("cid", 0);
+            if (pages != null && pages.length() > 0) {
+                int idx = Math.min(Math.max(0, r.page - 1), pages.length() - 1);
+                JSONObject p = pages.optJSONObject(idx);
+                if (p != null) cidLocal = p.optLong("cid", cidLocal);
+            }
+            JSONObject play = api.getPlayUrl(r.bvid, cidLocal, 127);
+            JSONObject dash = play.optJSONObject("dash");
+            if (dash == null) throw new Exception("没有 DASH 流（可能是付费/地区限制）");
+
+            Parsed p = new Parsed();
+            p.platform = Platforms.BILI;
+            p.bvid = r.bvid;
+            p.cid = cidLocal;
+            p.dash = dash;
+            p.qualities = BiliApi.qualities(dash);
+            p.title = view.optString("title", "");
+            JSONObject owner = view.optJSONObject("owner");
+            p.author = owner == null ? "" : owner.optString("name", "");
+            p.cover = https(view.optString("pic", ""));
+            p.durationMs = view.optLong("duration", 0) * 1000;
+            return p;
+        }
+
+        @Override
+        public long test(BiliApi api) throws Exception {
+            long t = System.currentTimeMillis();
+            api.getView("BV1bqy5zJE3W");
+            return System.currentTimeMillis() - t;
+        }
+    }
+
+    /** BugPk 公开接口：B 站 / 抖音，返回单个带音轨的 mp4（抖音还有图集和实况）。 */
+    static class Bugpk extends Provider {
+        final String plat;
+
+        Bugpk(String platform) {
+            super("bugpk_" + platform, "BugPk " + ("bili".equals(platform) ? "B站" : "抖音"), platform);
+            this.plat = platform;
+        }
+
+        @Override
+        public Parsed parse(String text, BiliApi api) throws Exception {
+            String link = "bili".equals(plat) ? biliLink(text) : douyinLink(text);
+            String endpoint = "bili".equals(plat)
+                    ? "https://api.bugpk.com/api/bilibili?url="
+                    : "https://api.bugpk.com/api/douyin?url=";
+            JSONObject j = new JSONObject(get(endpoint + enc(link), Net.MOBILE_UA, "https://api.bugpk.com/"));
+            if (j.optInt("code", 0) != 200) throw new Exception(str(j, "msg").isEmpty() ? "接口返回异常" : str(j, "msg"));
+            JSONObject d = j.optJSONObject("data");
+            if (d == null) throw new Exception("接口返回为空");
+
+            Parsed p = new Parsed();
+            p.platform = plat;
+            p.title = firstNonEmpty(str(d, "title"), str(d, "desc"));
+            p.cover = https(str(d, "cover"));
+            JSONObject author = d.optJSONObject("author");
+            p.author = author != null ? str(author, "name") : str(d, "auther");
+            if (p.author.isEmpty()) {
+                JSONObject user = d.optJSONObject("user");
+                if (user != null) p.author = str(user, "name");
+            }
+
+            List<String> imgs = strings(d.optJSONArray("images"));
+            String type = str(d, "type");
+            p.fileUrl = https(str(d, "url"));
+            if (p.fileUrl.isEmpty()) {
+                JSONArray videos = d.optJSONArray("videos");
+                if (videos != null && videos.length() > 0) {
+                    JSONObject v = videos.optJSONObject(0);
+                    if (v != null) {
+                        p.fileUrl = https(str(v, "url"));
+                        if (p.durationMs == 0) p.durationMs = num(v, "duration") * 1000;
+                    }
+                }
+            }
+            JSONArray backups = d.optJSONArray("video_backup");
+            if (p.fileUrl.isEmpty() && backups != null && backups.length() > 0) {
+                p.fileUrl = https(str(backups.optJSONObject(0), "url"));
+            }
+            if (p.fileUrl.isEmpty() && imgs.isEmpty()) throw new Exception("没拿到播放地址");
+
+            if (p.fileUrl.isEmpty() || "image".equals(type) || "live".equals(type)) {
+                if (!imgs.isEmpty()) {
+                    p.kind = "images";
+                    p.images = imgs;
+                }
+            }
+            if (p.durationMs == 0) p.durationMs = (long) (d.optDouble("duration", 0) * 1000);
+            p.width = (int) num(d, "width");
+            p.height = (int) num(d, "height");
+            return p;
+        }
+
+        @Override
+        public long test(BiliApi api) throws Exception {
+            String sample = "bili".equals(plat)
+                    ? "https://www.bilibili.com/video/BV1bqy5zJE3W"
+                    : "https://www.douyin.com/video/7707660433071700410";
+            long t = System.currentTimeMillis();
+            parse(sample, api);
+            return System.currentTimeMillis() - t;
+        }
+    }
+
+    /** 星之阁：抖音 720p 兜底。 */
+    static class XingzhigeDouyin extends Provider {
+        XingzhigeDouyin() {
+            super("xingzhige_douyin", "星之阁 抖音", Platforms.DOUYIN);
+        }
+
+        @Override
+        public Parsed parse(String text, BiliApi api) throws Exception {
+            String link = douyinLink(text);
+            JSONObject j = new JSONObject(get("https://api.xingzhige.com/API/douyin/?url=" + enc(link), Net.MOBILE_UA));
+            if (j.optInt("code", -1) != 0) throw new Exception(str(j, "msg").isEmpty() ? "接口返回异常" : str(j, "msg"));
+            JSONObject d = j.optJSONObject("data");
+            JSONObject item = d == null ? null : d.optJSONObject("item");
+            if (item == null) throw new Exception("接口返回为空");
+
+            Parsed p = new Parsed();
+            p.platform = Platforms.DOUYIN;
+            p.title = firstNonEmpty(str(item, "title"), str(item, "desc"));
+            p.cover = https(str(item, "cover"));
+            JSONObject author = d.optJSONObject("author");
+            if (author != null) p.author = str(author, "name");
+            p.fileUrl = https(str(item, "url"));
+            List<String> imgs = strings(item.optJSONArray("images"));
+            if (p.fileUrl.isEmpty() && !imgs.isEmpty()) {
+                p.kind = "images";
+                p.images = imgs;
+            }
+            if (p.fileUrl.isEmpty() && p.images.isEmpty()) throw new Exception("没拿到播放地址");
+            return p;
+        }
+
+        @Override
+        public long test(BiliApi api) throws Exception {
+            long t = System.currentTimeMillis();
+            parse("https://www.douyin.com/video/7707660433071700410", api);
+            return System.currentTimeMillis() - t;
+        }
+    }
+
+    /** 快手本地解析：直接读分享页里内嵌的数据，不依赖任何第三方接口。 */
+    static class KuaishouLocal extends Provider {
+        KuaishouLocal() {
+            super("kuaishou_local", "快手本地", Platforms.KUAISHOU);
+        }
+
+        @Override
+        public Parsed parse(String text, BiliApi api) throws Exception {
+            return KuaishouApi.parse(text);
+        }
+
+        @Override
+        public long test(BiliApi api) throws Exception {
+            return KuaishouApi.ping();
+        }
+    }
+
+    /** BugPk 快手：第三方接口兜底（本地解析失败时用）。 */
+    static class BugpkKuaishou extends Provider {
+        BugpkKuaishou() {
+            super("bugpk_kuaishou", "BugPk 快手", Platforms.KUAISHOU);
+        }
+
+        @Override
+        public Parsed parse(String text, BiliApi api) throws Exception {
+            String link = firstLink(text);
+            JSONObject j = new JSONObject(get("https://api.bugpk.com/api/kuaishou?url=" + enc(link),
+                    Net.MOBILE_UA, "https://api.bugpk.com/"));
+            if (j.optInt("code", 0) != 200) throw new Exception(str(j, "msg").isEmpty() ? "接口返回异常" : str(j, "msg"));
+            JSONObject d = j.optJSONObject("data");
+            if (d == null) throw new Exception("接口返回为空");
+
+            Parsed p = new Parsed();
+            p.platform = Platforms.KUAISHOU;
+            p.title = firstNonEmpty(str(d, "title"), str(d, "caption"));
+            // 快手 author 通常是字符串，但有些接口返回对象；先判类型，避免把整段 JSON 当作者名
+            Object authorObj = d.opt("author");
+            if (authorObj instanceof JSONObject) {
+                p.author = str((JSONObject) authorObj, "name");
+            } else {
+                p.author = str(d, "author");
+            }
+            p.cover = https(str(d, "cover"));
+            p.fileUrl = https(str(d, "url"));
+            List<String> imgs = strings(d.optJSONArray("images"));
+            if (p.fileUrl.isEmpty() && !imgs.isEmpty()) {
+                p.kind = "images";
+                p.images = imgs;
+            }
+            if (p.fileUrl.isEmpty() && p.images.isEmpty()) throw new Exception("没拿到播放地址");
+            return p;
+        }
+
+        @Override
+        public long test(BiliApi api) throws Exception {
+            long t = System.currentTimeMillis();
+            parse("https://www.kuaishou.com/f/X7XA0IJXjQwr5mQ", api);
+            return System.currentTimeMillis() - t;
+        }
+    }
+
+    /** BugPk 小红书：图文 images[] / 视频（需要带 xsec_token 的完整分享链接）。 */
+    static class BugpkXhs extends Provider {
+        BugpkXhs() {
+            super("bugpk_xhs", "BugPk 小红书", Platforms.XHS);
+        }
+
+        @Override
+        public Parsed parse(String text, BiliApi api) throws Exception {
+            String link = firstLink(text);
+            if (link.contains("xhslink.com")) link = resolveRedirect(link, Net.MOBILE_UA);
+            JSONObject j = new JSONObject(get("https://api.bugpk.com/api/xhsjx?url=" + enc(link),
+                    Net.MOBILE_UA, "https://api.bugpk.com/"));
+            if (j.optInt("code", 0) != 200) {
+                String msg = str(j, "msg");
+                if (msg.contains("规范")) msg = "链接不规范：请从小红书「分享」复制完整链接（要带 xsec_token）";
+                throw new Exception(msg.isEmpty() ? "接口返回异常" : msg);
+            }
+            JSONObject d = j.optJSONObject("data");
+            if (d == null) throw new Exception("接口返回为空");
+
+            Parsed p = new Parsed();
+            p.platform = Platforms.XHS;
+            p.title = firstNonEmpty(str(d, "title"), str(d, "desc"));
+            JSONObject author = d.optJSONObject("author");
+            if (author != null) p.author = str(author, "name");
+            p.cover = https(str(d, "cover"));
+            List<String> imgs = strings(d.optJSONArray("images"));
+            p.fileUrl = https(str(d, "url"));
+            if (!imgs.isEmpty()) {
+                p.kind = "images";
+                p.images = imgs;
+            } else if (p.fileUrl.isEmpty()) {
+                throw new Exception("没拿到图片或播放地址");
+            }
+            return p;
+        }
+
+        @Override
+        public long test(BiliApi api) throws Exception {
+            long t = System.currentTimeMillis();
+            parse("https://www.xiaohongshu.com/explore/6a840ef900000000270231e6", api);
+            return System.currentTimeMillis() - t;
+        }
+    }
+
+    /** BugPk 微博：接口给的代理链国内超时，这里解出原链，靠 weibo Referer 直连。 */
+    static class BugpkWeibo extends Provider {
+        BugpkWeibo() {
+            super("bugpk_weibo", "BugPk 微博", Platforms.WEIBO);
+        }
+
+        @Override
+        public Parsed parse(String text, BiliApi api) throws Exception {
+            String link = firstLink(text);
+            if (link.contains("t.cn") || link.contains("weibo.cn")) link = resolveRedirect(link, Net.MOBILE_UA);
+            JSONObject j = new JSONObject(get("https://api.bugpk.com/api/weibo?url=" + enc(link),
+                    Net.MOBILE_UA, "https://api.bugpk.com/"));
+            if (j.optInt("code", 0) != 200) throw new Exception(str(j, "msg").isEmpty() ? "接口返回异常" : str(j, "msg"));
+            JSONObject d = j.optJSONObject("data");
+            if (d == null) throw new Exception("接口返回为空");
+
+            Parsed p = new Parsed();
+            p.platform = Platforms.WEIBO;
+            p.title = firstNonEmpty(str(d, "title"), str(d, "desc"));
+            JSONObject author = d.optJSONObject("author");
+            if (author != null) p.author = str(author, "name");
+            p.cover = https(Net.unwrapProxy(str(d, "cover")));
+            p.fileUrl = https(Net.unwrapProxy(str(d, "url")));
+            if (p.fileUrl.isEmpty()) {
+                JSONArray backups = d.optJSONArray("video_backup");
+                if (backups != null && backups.length() > 0) {
+                    p.fileUrl = https(Net.unwrapProxy(str(backups.optJSONObject(0), "url")));
+                }
+            }
+            if (p.fileUrl.isEmpty()) throw new Exception("没拿到播放地址");
+            p.durationMs = num(d, "duration"); // 微博接口是毫秒
+            return p;
+        }
+
+        @Override
+        public long test(BiliApi api) throws Exception {
+            long t = System.currentTimeMillis();
+            parse("https://weibo.com/tv/show/1034:4607838526570537", api);
+            return System.currentTimeMillis() - t;
+        }
+    }
+
+    /**
+     * X 官方 syndication 嵌入接口：不需要 key，也不经过 Cloudflare 镜像（vx/fx 经常 403），
+     * 是目前最稳的推文解析路线。token 算法来自冻结的嵌入页脚本，必须和 JS 一致。
+     */
+    static class TwitterSyn extends Provider {
+        TwitterSyn() {
+            super("twitter_syn", "X 嵌入接口", Platforms.TWITTER);
+        }
+
+        @Override
+        public Parsed parse(String text, BiliApi api) throws Exception {
+            Matcher m = RE_TWEET.matcher(text == null ? "" : text);
+            if (!m.find()) throw new Exception("没识别出推文链接");
+            String id = m.group(2);
+            String token = xToken(id);
+            String url = "https://cdn.syndication.twimg.com/tweet-result?id=" + id + "&lang=zh-cn&token=" + token;
+            JSONObject j = new JSONObject(get(url, Net.MOBILE_UA));
+            if (j.length() == 0) throw new Exception("推文数据为空（可能已删除或受保护）");
+            String type = str(j, "__typename");
+            if (!type.isEmpty() && !"Tweet".equals(type)) throw new Exception("推文不存在或已删除");
+
+            Parsed p = new Parsed();
+            p.platform = Platforms.TWITTER;
+            p.title = oneLine(str(j, "text"));
+            JSONObject user = j.optJSONObject("user");
+            if (user != null) p.author = firstNonEmpty(str(user, "name"), str(user, "screen_name"));
+
+            JSONArray details = j.optJSONArray("mediaDetails");
+            if (details == null || details.length() == 0) throw new Exception("这条推文没有图片或视频");
+
+            List<String> imgs = new ArrayList<>();
+            for (int i = 0; i < details.length(); i++) {
+                JSONObject d = details.optJSONObject(i);
+                if (d == null) continue;
+                String kind = str(d, "type");
+                String thumb = https(str(d, "media_url_https"));
+                if ("video".equals(kind) || "animated_gif".equals(kind)) {
+                    JSONObject vi = d.optJSONObject("video_info");
+                    JSONArray variants = vi == null ? null : vi.optJSONArray("variants");
+                    String best = "";
+                    String hls = "";
+                    long bestBitrate = -1;
+                    if (variants != null) {
+                        for (int k = 0; k < variants.length(); k++) {
+                            JSONObject v = variants.optJSONObject(k);
+                            if (v == null) continue;
+                            String ct = str(v, "content_type").toLowerCase(Locale.US);
+                            String u = https(str(v, "url"));
+                            if (u.isEmpty()) continue;
+                            if (ct.contains("mpegurl") || u.contains(".m3u8")) {
+                                if (hls.isEmpty()) hls = u;
+                                continue;
+                            }
+                            if (!ct.contains("mp4") && !u.contains(".mp4")) continue;
+                            long br = num(v, "bitrate");
+                            if (br >= bestBitrate) {
+                                bestBitrate = br;
+                                best = u;
+                            }
+                        }
+                    }
+                    // 动图（animated_gif）在 X 上就是无声 mp4：标成 gif，播放器会循环
+                    if (best.isEmpty() && !hls.isEmpty()) best = hls;
+                    if (!best.isEmpty() && p.fileUrl.isEmpty()) {
+                        p.fileUrl = best;
+                        if ("animated_gif".equals(kind)) p.kind = "gif";
+                        p.cover = firstNonEmpty(thumb, p.cover);
+                        p.durationMs = num(vi, "duration_millis");
+                        JSONObject sizes = d.optJSONObject("sizes");
+                        JSONObject large = sizes == null ? null : sizes.optJSONObject("large");
+                        if (large != null) {
+                            p.width = (int) num(large, "w");
+                            p.height = (int) num(large, "h");
+                        }
+                    } else if (!thumb.isEmpty()) {
+                        imgs.add(thumb);
+                    }
+                } else if (!thumb.isEmpty()) {
+                    imgs.add(thumb);
+                }
+            }
+            if (p.fileUrl.isEmpty()) {
+                if (imgs.isEmpty()) throw new Exception("这条推文没有可下载的媒体");
+                p.kind = "images";
+                p.images = imgs;
+                p.cover = imgs.get(0);
+            }
+            return p;
+        }
+
+        @Override
+        public long test(BiliApi api) throws Exception {
+            long t = System.currentTimeMillis();
+            parse("https://x.com/Interior/status/463440424141459456", api);
+            return System.currentTimeMillis() - t;
+        }
+    }
+
+    /** 推文嵌入接口的 token：((id/1e15)*π) 的 base36 表示，去掉 0 和点号。 */
+    static String xToken(String id) {
+        double v;
+        try {
+            v = Double.parseDouble(id) / 1e15 * Math.PI;
+        } catch (Exception e) {
+            return "";
+        }
+        long ip = (long) v;
+        double rest = v - ip;
+        if (rest <= 0) return Long.toString(ip, 36).replace("0", "");
+        for (int n = 1; n <= 24; n++) {
+            double x = rest;
+            int[] d = new int[n];
+            for (int i = 0; i < n; i++) {
+                x *= 36;
+                d[i] = (int) x;
+                x -= d[i];
+            }
+            if (x * 36 >= 18) {
+                int i = n - 1;
+                while (i >= 0 && d[i] == 35) {
+                    d[i] = 0;
+                    i--;
+                }
+                if (i >= 0) d[i]++;
+            }
+            StringBuilder cur = new StringBuilder();
+            for (int i = 0; i < n; i++) cur.append(Character.forDigit(d[i], 36));
+            if (ip + parseBase36(cur.toString()) == v) {
+                return (Long.toString(ip, 36) + cur).replace("0", "").replace(".", "");
+            }
+        }
+        return "";
+    }
+
+    static double parseBase36(String s) {
+        double acc = 0;
+        double scale = 1;
+        for (int i = 0; i < s.length(); i++) {
+            scale /= 36;
+            acc += Character.digit(s.charAt(i), 36) * scale;
+        }
+        return acc;
+    }
+
+    /**
+     * X / 推特：vx / fx / fixvx 三个免 key 镜像，字段结构不同，统一在这里适配。
+     * 实测（2026-11-29 手机网络）：vx / fixvx 对浏览器 UA 一律 403（Cloudflare），
+     * 换成 vxTwitter 自己的 bot UA 就 200；fx 不挑 UA。所以按域名分别给 UA。
+     */
+    static class Twitter extends Provider {
+        /** vx / fixvx 只放行这个 UA，浏览器 UA 会被 Cloudflare 挡成 403。 */
+        private static final String BOT_UA = "vxTwitter/1.0 (+https://github.com/dylanpdx/BetterTwitFix)";
+        final String base;
+
+        Twitter(String key, String name, String base) {
+            super("twitter_" + key, name, Platforms.TWITTER);
+            this.base = base;
+        }
+
+        /** vx 系（含 fixvx fork）返回的是同一种扁平结构。 */
+        private boolean isVx() {
+            return base.contains("vxtwitter") || base.contains("fixvx");
+        }
+
+        private String ua() {
+            return isVx() ? BOT_UA : Net.MOBILE_UA;
+        }
+
+        @Override
+        public Parsed parse(String text, BiliApi api) throws Exception {
+            Matcher m = RE_TWEET.matcher(text == null ? "" : text);
+            if (!m.find()) throw new Exception("没识别出推文链接");
+            String user = m.group(1);
+            String id = m.group(2);
+            // 镜像被限流时换一次重试；getJson 会把「返回网页」也当失败
+            JSONObject j = getJson(base + user + "/status/" + id, ua(), 2);
+
+            Parsed p = new Parsed();
+            p.platform = Platforms.TWITTER;
+            if (isVx()) {
+                p.title = oneLine(str(j, "text"));
+                p.author = firstNonEmpty(str(j, "user_name"), str(j, "user_screen_name"));
+                p.cover = https(str(j, "user_profile_image_url"));
+                JSONArray media = j.optJSONArray("media_extended");
+                String video = "";
+                if (media != null) {
+                    List<String> imgs = new ArrayList<>();
+                    for (int i = 0; i < media.length(); i++) {
+                        JSONObject it = media.optJSONObject(i);
+                        if (it == null) continue;
+                        String type = str(it, "type");
+                        String url = https(str(it, "url"));
+                        if ("video".equals(type) || "gif".equals(type)) {
+                            if (video.isEmpty()) {
+                                video = url;
+                                p.cover = firstNonEmpty(https(str(it, "thumbnail_url")), p.cover);
+                                JSONObject size = it.optJSONObject("size");
+                                p.width = (int) num(size, "width");
+                                p.height = (int) num(size, "height");
+                            }
+                        } else if (!url.isEmpty()) {
+                            imgs.add(url);
+                        }
+                    }
+                    if (video.isEmpty()) {
+                        List<String> all = strings(j.optJSONArray("mediaURLs"));
+                        if (!imgs.isEmpty()) {
+                            p.kind = "images";
+                            p.images = imgs;
+                            p.cover = imgs.get(0);
+                        } else if (!all.isEmpty()) {
+                            p.kind = "images";
+                            p.images = all;
+                            p.cover = all.get(0);
+                        }
+                    }
+                }
+                p.fileUrl = video;
+            } else {
+                JSONObject tweet = j.optJSONObject("tweet");
+                if (tweet == null) throw new Exception("推文不存在或接口异常");
+                p.title = oneLine(str(tweet, "text"));
+                JSONObject a = tweet.optJSONObject("author");
+                if (a != null) p.author = firstNonEmpty(str(a, "name"), str(a, "screen_name"));
+                p.cover = a == null ? "" : https(str(a, "avatar_url"));
+                JSONObject media = tweet.optJSONObject("media");
+                String video = "";
+                if (media != null) {
+                    List<String> imgs = new ArrayList<>();
+                    JSONArray all = media.optJSONArray("all");
+                    if (all != null) {
+                        for (int i = 0; i < all.length(); i++) {
+                            JSONObject it = all.optJSONObject(i);
+                            if (it == null) continue;
+                            String type = str(it, "type");
+                            String url = https(str(it, "url"));
+                            if ("video".equals(type) || "gif".equals(type)) {
+                                if (video.isEmpty()) {
+                                    video = url;
+                                    p.cover = firstNonEmpty(https(str(it, "thumbnail_url")), p.cover);
+                                    p.width = (int) num(it, "width");
+                                    p.height = (int) num(it, "height");
+                                }
+                            } else if (!url.isEmpty()) imgs.add(url);
+                        }
+                    }
+                    if (video.isEmpty() && !imgs.isEmpty()) {
+                        p.kind = "images";
+                        p.images = imgs;
+                        p.cover = imgs.get(0);
+                    }
+                    if (a != null) p.cover = firstNonEmpty(p.cover, https(str(a, "avatar_url")));
+                }
+                p.fileUrl = video;
+            }
+            if (p.fileUrl.isEmpty() && p.images.isEmpty()) throw new Exception("这条推文没有可下载的媒体");
+            return p;
+        }
+
+        @Override
+        public long test(BiliApi api) throws Exception {
+            long t = System.currentTimeMillis();
+            parse("https://x.com/Interior/status/463440424141459456", api);
+            return System.currentTimeMillis() - t;
+        }
+    }
+
+    /** tikwm：TikTok 免 key，返回无水印 play / 有水印 wmplay。 */
+    static class Tikwm extends Provider {
+        /** 实测：裸域更稳（www 偶尔返回非 JSON），但慢，5–7s，所以放最后兜底。 */
+        private static final String[] HOSTS = {
+                "https://tikwm.com/api/?url=",
+                "https://www.tikwm.com/api/?url=",
+        };
+
+        Tikwm() {
+            super("tikwm", "tikwm TikTok", Platforms.TIKTOK);
+        }
+
+        @Override
+        public Parsed parse(String text, BiliApi api) throws Exception {
+            String link = firstLink(text);
+            JSONObject d = null;
+            Exception last = null;
+            for (String host : HOSTS) {
+                try {
+                    JSONObject r = getJson(host + enc(link), Net.MOBILE_UA, 2);
+                    if (r.optInt("code", -1) != 0) {
+                        String msg = str(r, "msg");
+                        last = new Exception(msg.isEmpty() ? "接口返回异常" : msg);
+                        continue;
+                    }
+                    JSONObject dd = r.optJSONObject("data");
+                    if (dd == null) {
+                        last = new Exception("接口返回为空");
+                        continue;
+                    }
+                    d = dd;
+                    break;
+                } catch (Exception e) {
+                    last = e;
+                }
+            }
+            if (d == null) throw last == null ? new Exception("接口无响应") : last;
+
+            Parsed p = new Parsed();
+            p.platform = Platforms.TIKTOK;
+            p.title = str(d, "title");
+            JSONObject author = d.optJSONObject("author");
+            if (author != null) p.author = str(author, "nickname");
+            p.cover = https(str(d, "origin_cover"));
+            if (p.cover.isEmpty()) p.cover = https(str(d, "cover"));
+            p.fileUrl = https(str(d, "hdplay"));
+            if (p.fileUrl.isEmpty()) p.fileUrl = https(str(d, "play"));
+            if (p.fileUrl.isEmpty()) p.fileUrl = https(str(d, "wmplay"));
+            if (p.fileUrl.isEmpty()) throw new Exception("没拿到播放地址");
+            p.durationMs = num(d, "duration") * 1000;
+            p.width = (int) num(d, "width");
+            p.height = (int) num(d, "height");
+            return p;
+        }
+
+        @Override
+        public long test(BiliApi api) throws Exception {
+            long t = System.currentTimeMillis();
+            parse("https://www.tiktok.com/@scout2015/video/6718335390845095173", api);
+            return System.currentTimeMillis() - t;
+        }
+    }
+
+    static String firstNonEmpty(String a, String b) {
+        return a != null && !a.isEmpty() ? a : (b == null ? "" : b);
+    }
+
+    static String oneLine(String s) {
+        if (s == null) return "";
+        String t = s.replace('\n', ' ').replace('\r', ' ').trim();
+        return t.length() > 120 ? t.substring(0, 120) + "…" : t;
+    }
+}

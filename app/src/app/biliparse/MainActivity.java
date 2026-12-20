@@ -1,0 +1,1321 @@
+package app.biliparse;
+
+import android.app.Activity;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Intent;
+import android.content.Context;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.text.InputType;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.Window;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+
+import app.biliparse.model.Parsed;
+import app.biliparse.model.ProviderInfo;
+import app.biliparse.model.Quality;
+import app.biliparse.model.Stream;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+public class MainActivity extends Activity {
+
+    private final ExecutorService pool = Executors.newSingleThreadExecutor();
+    /** 更新检查单独一个线程，别和解析/下载抢排队。 */
+    private final ExecutorService updatePool = Executors.newSingleThreadExecutor();
+    private final Handler main = new Handler(Looper.getMainLooper());
+
+    private Ui ui;
+
+    private EditText input;
+    private final android.util.LruCache<String, Bitmap> coverCache =
+            new android.util.LruCache<String, Bitmap>(4 * 1024 * 1024);
+    private String lastLink = "";
+    private TextView hint;
+    private LinearLayout resultBox;
+    private LinearLayout homeBox;
+    private FrameLayout coverWrap;
+    private ImageView cover;
+    /** 封面加载代次：解析出下一条时 +1，晚到的旧图直接丢弃。 */
+    private int coverGen;
+    private TextView videoTitle;
+    private LinearLayout authorRow;
+    private TextView authorName;
+    private final List<android.animation.ObjectAnimator> skAnims = new ArrayList<>();
+    private TextView viaText;
+    private FrameLayout badgeHolder;
+    private LinearLayout skeletonBox;
+    private TextView videoMeta;
+    private LinearLayout chipRow;
+    private LinearLayout qualityBox;
+
+    private Button playBtn;
+    private Button downloadBtn;
+    private Button parseBtn;
+
+    /** 后台下载时，软件内进度轮询（读 DownloadService 的静态进度）。 */
+    private final Runnable pollDownload = new Runnable() {
+        @Override public void run() {
+            if (DownloadService.running) {
+                showProgress(DownloadService.pct, DownloadService.stage, DownloadService.detail);
+                main.postDelayed(this, 250);
+            } else {
+                hideProgress();
+            }
+        }
+    };
+    private String currentPic = "";
+    private Parsed current;
+    private LinearLayout progressPanel;
+    private TextView progressStage;
+    private TextView progressPct;
+    private TextView progressDetail;
+    private ProgressStrip progressStrip;
+
+    private String currentTitle = "";
+    private int qn = 0;
+    private int selectedChip = -1;
+    private List<Quality> qualities = new ArrayList<>();
+    private boolean busy = false;
+    private View updateDot;
+    private boolean updateDialogShown;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        ui = new Ui(this);
+        super.onCreate(savedInstanceState);
+        Engine.attach(this);
+        applyChrome();
+        buildUi();
+        qn = Prefs.get(this).qn();
+        if (getIntent() != null && Intent.ACTION_SEND.equals(getIntent().getAction())) {
+            String shared = getIntent().getStringExtra(Intent.EXTRA_TEXT);
+            if (shared != null && !shared.trim().isEmpty()) {
+                String link = extractLink(shared);
+                String text = link != null ? link : shared.trim();
+                input.setText(text);
+                startParse(text);
+            }
+        } else {
+            readClipboard();
+        }
+        checkUpdateOnLaunch();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        Ui fresh = new Ui(this);
+        if (fresh.dark != ui.dark) {
+            ui = fresh;
+            applyChrome();
+            String keep = input == null ? "" : input.getText().toString();
+            buildUi();
+            if (!keep.isEmpty()) {
+                input.setText(keep);
+                input.setSelection(keep.length());
+            }
+        }
+        refreshUpdateDot();
+    }
+
+    @Override
+    protected void onDestroy() {
+        // 清掉所有已排队的 main.post 回调：它们捕获了 Activity，销毁后执行会触发窗口泄漏 / BadTokenException
+        main.removeCallbacksAndMessages(null);
+        for (android.animation.ObjectAnimator a : skAnims) a.cancel();
+        skAnims.clear();
+        pool.shutdownNow();
+        updatePool.shutdownNow();
+        super.onDestroy();
+    }
+
+    private void applyChrome() {
+        Window w = getWindow();
+        w.setStatusBarColor(ui.bg);
+        w.setNavigationBarColor(ui.bg);
+        if (Build.VERSION.SDK_INT >= 23) {
+            int flags = 0;
+            if (!ui.dark) {
+                flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+                if (Build.VERSION.SDK_INT >= 26) flags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+            }
+            w.getDecorView().setSystemUiVisibility(flags);
+        }
+    }
+
+    // ---------------- UI ----------------
+
+    private void buildUi() {
+        // 主题切换会重入：先取消旧骨架屏动画，避免旧动画持有已废弃的 View / 无界累积
+        for (android.animation.ObjectAnimator a : skAnims) a.cancel();
+        skAnims.clear();
+        ScrollView scroll = new ScrollView(this);
+        scroll.setBackgroundColor(ui.bg);
+        scroll.setFillViewport(true);
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(ui.dp(18), ui.dp(22), ui.dp(18), ui.dp(36));
+        scroll.addView(root, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // 顶栏：更新（左） + 设置（右）
+        LinearLayout bar = ui.topBar("视频解析");
+        FrameLayout updateWrap = new FrameLayout(this);
+        updateWrap.addView(ui.iconButton(R.drawable.ic_update, this::openUpdate),
+                new FrameLayout.LayoutParams(ui.dp(48), ui.dp(48)));
+        updateDot = new View(this);
+        updateDot.setBackground(ui.round(ui.danger, 4));
+        FrameLayout.LayoutParams udlp = new FrameLayout.LayoutParams(
+                ui.dp(9), ui.dp(9), Gravity.TOP | Gravity.END);
+        udlp.topMargin = ui.dp(9);
+        udlp.rightMargin = ui.dp(9);
+        updateDot.setVisibility(View.GONE);
+        updateWrap.addView(updateDot, udlp);
+        bar.addView(updateWrap, new LinearLayout.LayoutParams(ui.dp(48), ui.dp(48)));
+        bar.addView(ui.iconButton(R.drawable.ic_settings,
+                () -> startActivity(new android.content.Intent(this, SettingsActivity.class))));
+        root.addView(bar);
+
+        // 输入卡片
+        LinearLayout composer = ui.card();
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        clp.topMargin = ui.dp(16);
+        root.addView(composer, clp);
+
+        input = new EditText(this);
+        input.setHint("粘贴任意平台链接，或 BV 号");
+        input.setHintTextColor(ui.faint);
+        input.setTextSize(14.5f);
+        input.setTextColor(ui.ink);
+        input.setBackground(null);
+        input.setPadding(0, ui.dp(8), 0, ui.dp(8));
+        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+        input.setMinLines(2);
+        input.setGravity(Gravity.TOP | Gravity.START);
+        input.setIncludeFontPadding(false);
+        composer.addView(input);
+
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        actions.setGravity(Gravity.CENTER_VERTICAL);
+        actions.setPadding(0, ui.dp(10), 0, 0);
+
+        Button pasteBtn = new Button(this);
+        pasteBtn.setText("粘贴");
+        ui.styleAccentSoft(pasteBtn);
+        LinearLayout.LayoutParams pastelp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ui.dp(38));
+        pastelp.rightMargin = ui.dp(6);
+        actions.addView(pasteBtn, pastelp);
+        pasteBtn.setOnClickListener(v -> pasteFromClipboard());
+
+        Button clearBtn = new Button(this);
+        clearBtn.setText("清空");
+        ui.styleGhost(clearBtn);
+        LinearLayout.LayoutParams cl = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ui.dp(38));
+        cl.rightMargin = ui.dp(6);
+        actions.addView(clearBtn, cl);
+
+        hint = ui.text("", 12, ui.muted, false);
+        hint.setMaxLines(2);
+        actions.addView(hint, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        clearBtn.setOnClickListener(v -> {
+            input.setText("");
+            hint.setText("");
+            currentPic = "";
+            current = null;
+            if (!busy) hideProgress();
+            showSkeleton(false);
+            resultBox.setVisibility(View.GONE);
+            playBtn.setVisibility(View.VISIBLE);
+            playBtn.setText("播放");
+            downloadBtn.setText("下载");
+            refreshHome();
+            input.requestFocus();
+        });
+
+        parseBtn = new Button(this);
+        parseBtn.setText("解析");
+        ui.styleButton(parseBtn, true);
+        parseBtn.setOnClickListener(v -> startParse(input.getText().toString()));
+        actions.addView(parseBtn, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ui.dp(38)));
+
+        composer.addView(actions);
+
+        // 首页空状态引导：平台图标墙 + 最近解析（有结果时自动隐藏）
+        homeBox = buildHomeBox();
+        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hlp.topMargin = ui.dp(14);
+        root.addView(homeBox, hlp);
+
+        // 结果卡片
+        resultBox = ui.card();
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rlp.topMargin = ui.dp(14);
+        root.addView(resultBox, rlp);
+        resultBox.setVisibility(View.GONE);
+
+        // 解析中的骨架屏：和结果卡同位置同结构，出结果原地替换，避免布局跳动
+        // 只构建一次（buildUi 只在 onCreate/主题切换时调用），不要放进任何点击监听里
+        skeletonBox = ui.card();
+        LinearLayout.LayoutParams sklp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        sklp.topMargin = ui.dp(14);
+        root.addView(skeletonBox, sklp);
+        View skCover = new View(this);
+        skCover.setBackground(ui.round(ui.surfaceContainerHigh, 10));
+        skeletonBox.addView(skCover, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ui.dp(178)));
+        skeletonBox.addView(skelRow(0.78f, 16));
+        skeletonBox.addView(skelRow(0.45f, 12));
+        skeletonBox.setVisibility(View.GONE);
+
+        // 沉浸式头图：封面 + 底部渐变遮罩 + 叠在封面上的标题/作者/平台徽章
+        coverWrap = new FrameLayout(this);
+        ui.clipRounded(coverWrap, 12, ui.surface2);
+        cover = new ImageView(this);
+        cover.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        coverWrap.addView(cover, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // 底部渐变：从上透明到下黑，保证叠字可读
+        View scrim = new View(this);
+        android.graphics.drawable.GradientDrawable gd = new android.graphics.drawable.GradientDrawable(
+                android.graphics.drawable.GradientDrawable.Orientation.BOTTOM_TOP,
+                new int[]{0xCC000000, 0x66000000, 0x00000000});
+        scrim.setBackground(gd);
+        coverWrap.addView(scrim, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ui.dp(110), Gravity.BOTTOM));
+
+        LinearLayout overlay = new LinearLayout(this);
+        overlay.setOrientation(LinearLayout.VERTICAL);
+        FrameLayout.LayoutParams olp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM);
+        olp.setMargins(ui.dp(14), 0, ui.dp(14), ui.dp(12));
+        coverWrap.addView(overlay, olp);
+
+        videoTitle = ui.text("", 17, 0xFFFFFFFF, true);
+        videoTitle.setMaxLines(3);
+        videoTitle.setLineSpacing(ui.dp(2), 1f);
+        videoTitle.setShadowLayer(ui.dp(2), 0, ui.dp(1), 0x80000000);
+        overlay.addView(videoTitle);
+
+        // 作者 + 平台徽章（叠在封面底部）
+        authorRow = new LinearLayout(this);
+        authorRow.setOrientation(LinearLayout.HORIZONTAL);
+        authorRow.setGravity(Gravity.CENTER_VERTICAL);
+        authorRow.setPadding(0, ui.dp(6), 0, 0);
+        authorName = ui.text("", 12.5f, 0xFFE8E8EF, true);
+        authorName.setSingleLine(true);
+        authorName.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        authorRow.addView(authorName, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        badgeHolder = new FrameLayout(this);
+        authorRow.addView(badgeHolder);
+        overlay.addView(authorRow);
+
+        resultBox.addView(coverWrap, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ui.dp(208)));
+
+        // 参数行（小号灰字，只放时长/分辨率/张数这类）
+        videoMeta = ui.text("", 11.5f, ui.muted, false);
+        videoMeta.setPadding(0, ui.dp(10), 0, 0);
+        resultBox.addView(videoMeta);
+
+        // 清晰度
+        qualityBox = new LinearLayout(this);
+        qualityBox.setOrientation(LinearLayout.VERTICAL);
+        resultBox.addView(qualityBox);
+
+        View d2 = ui.divider();
+        LinearLayout.LayoutParams d2lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, ui.dp(1)));
+        d2lp.topMargin = ui.dp(14);
+        qualityBox.addView(d2, d2lp);
+
+        TextView qLabel = ui.label("清晰度");
+        qLabel.setPadding(0, ui.dp(12), 0, ui.dp(8));
+        qualityBox.addView(qLabel);
+
+        HorizontalScrollView hsv = new HorizontalScrollView(this);
+        hsv.setHorizontalScrollBarEnabled(false);
+        chipRow = new LinearLayout(this);
+        chipRow.setOrientation(LinearLayout.HORIZONTAL);
+        hsv.addView(chipRow);
+        qualityBox.addView(hsv);
+
+        // 操作
+        LinearLayout btnRow = new LinearLayout(this);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+        btnRow.setPadding(0, ui.dp(14), 0, 0);
+
+        playBtn = new Button(this);
+        playBtn.setText("播放");
+        ui.styleButton(playBtn, true);
+        LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(0, ui.dp(44), 1f);
+        lp1.rightMargin = ui.dp(8);
+        btnRow.addView(playBtn, lp1);
+
+        downloadBtn = new Button(this);
+        downloadBtn.setText("下载");
+        ui.styleButton(downloadBtn, false);
+        btnRow.addView(downloadBtn, new LinearLayout.LayoutParams(0, ui.dp(44), 1f));
+        resultBox.addView(btnRow);
+
+        // 次级操作入口：长按封面弹出（复制视频链接 / 下载封面 / 复制封面链接）
+        // 长按提示放在参数行下方，避免用户不知道有这个手势
+        viaText = ui.text("", 11, ui.faint, false);
+        viaText.setSingleLine(true);
+        viaText.setPadding(0, ui.dp(6), 0, 0);
+        resultBox.addView(viaText);
+        coverWrap.setOnLongClickListener(v -> {
+            showCoverActions();
+            return true;
+        });
+
+        progressPanel = ui.panel();
+        LinearLayout.LayoutParams pplp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        pplp.topMargin = ui.dp(12);
+        resultBox.addView(progressPanel, pplp);
+        progressPanel.setVisibility(View.GONE);
+
+        LinearLayout phead = new LinearLayout(this);
+        phead.setOrientation(LinearLayout.HORIZONTAL);
+        phead.setGravity(Gravity.CENTER_VERTICAL);
+
+        progressStage = ui.text("准备中…", 13, ui.ink, true);
+        phead.addView(progressStage, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        progressPct = ui.text("0%", 20, ui.accent, true);
+        phead.addView(progressPct);
+        progressPanel.addView(phead);
+
+        progressStrip = new ProgressStrip(this, Ui.withAlpha(ui.line, 0xFF), ui.accent);
+        LinearLayout.LayoutParams stlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ui.dp(8));
+        stlp.topMargin = ui.dp(10);
+        progressPanel.addView(progressStrip, stlp);
+
+        progressDetail = ui.text("", 11.5f, ui.muted, false);
+        progressDetail.setPadding(0, ui.dp(8), 0, 0);
+        progressDetail.setMaxLines(2);
+        progressPanel.addView(progressDetail);
+
+        playBtn.setOnClickListener(v -> startPlay());
+        downloadBtn.setOnClickListener(v -> startDownload());
+
+        setContentView(scroll);
+    }
+
+    /** 首页空状态：支持平台图标墙 + 最近解析列表。有结果时隐藏，清空后恢复。 */
+    private LinearLayout buildHomeBox() {
+        LinearLayout box = ui.filledCard();
+        box.addView(ui.sectionTitle("支持平台"));
+
+        // 平台图标墙：点击只改输入框提示，不塞假链接
+        final String[][] platforms = {
+                {"bili", "B站"}, {"douyin", "抖音"}, {"kuaishou", "快手"},
+                {"xhs", "小红书"}, {"weibo", "微博"}, {"twitter", "X"}, {"tiktok", "TikTok"}
+        };
+        LinearLayout iconRow = new LinearLayout(this);
+        iconRow.setOrientation(LinearLayout.HORIZONTAL);
+        iconRow.setGravity(Gravity.CENTER_VERTICAL);
+        for (String[] p : platforms) {
+            TextView chip = ui.assistChip(p[1]);
+            chip.setCompoundDrawablesWithIntrinsicBounds(0, ui.platformIcon(p[0]), 0, 0);
+            chip.setCompoundDrawablePadding(ui.dp(4));
+            final String hintText = "粘贴" + p[1] + "分享链接，或作品 ID";
+            chip.setOnClickListener(v -> {
+                input.setHint(hintText);
+                input.requestFocus();
+                say("已切换为" + p[1] + "，粘贴链接后点「解析」");
+            });
+            iconRow.addView(chip, chipLp());
+        }
+        android.widget.HorizontalScrollView phsv = new android.widget.HorizontalScrollView(this);
+        phsv.setHorizontalScrollBarEnabled(false);
+        phsv.addView(iconRow);
+        LinearLayout.LayoutParams phlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        phlp.topMargin = ui.dp(8);
+        box.addView(phsv, phlp);
+
+        // 最近解析
+        final List<History.Item> history = History.read(new Prefs(this).historyJson());
+        box.addView(ui.divider());
+        TextView hTitle = ui.sectionTitle("最近解析");
+        LinearLayout.LayoutParams htlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        htlp.topMargin = ui.dp(12);
+        box.addView(hTitle, htlp);
+
+        if (history.isEmpty()) {
+            TextView empty = ui.text("解析过的视频会显示在这里，点一下即可重新解析", 12.5f, ui.muted, false);
+            empty.setPadding(0, ui.dp(8), 0, ui.dp(4));
+            box.addView(empty);
+        } else {
+            int n = Math.min(5, history.size());
+            for (int i = 0; i < n; i++) {
+                final History.Item it = history.get(i);
+                box.addView(historyRow(it));
+            }
+        }
+        return box;
+    }
+
+    /** 刷新首页引导（历史变化后调用），保持在原位置。 */
+    private void refreshHome() {
+        if (homeBox == null || homeBox.getParent() == null) return;
+        ViewGroup parent = (ViewGroup) homeBox.getParent();
+        int idx = parent.indexOfChild(homeBox);
+        parent.removeViewAt(idx);
+        homeBox = buildHomeBox();
+        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hlp.topMargin = ui.dp(14);
+        parent.addView(homeBox, idx, hlp);
+    }
+
+    /** 一条历史记录：标题 + 平台 + 相对时间；点按重解析，长按删除。 */
+    private View historyRow(final History.Item it) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        int pad = ui.dp(8);
+        row.setPadding(0, pad, 0, pad);
+        row.setBackground(ui.rippleBg(8));
+
+        TextView badge = ui.text(Engine.platformLabel(it.platform), 10.5f, ui.accent, true);
+        badge.setBackground(ui.round(ui.accentContainer, 6));
+        badge.setPadding(ui.dp(8), ui.dp(3), ui.dp(8), ui.dp(3));
+        row.addView(badge);
+
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        tlp.leftMargin = ui.dp(10);
+        TextView title = ui.text(it.title == null || it.title.isEmpty() ? it.url : it.title, 13, ui.ink, false);
+        title.setSingleLine(true);
+        title.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        texts.addView(title);
+        TextView sub = ui.text(relTime(it.at), 11, ui.faint, false);
+        texts.addView(sub);
+        row.addView(texts, tlp);
+
+        row.setOnClickListener(v -> {
+            input.setText(it.url);
+            input.setSelection(it.url.length());
+            startParse(it.url);
+        });
+        row.setOnLongClickListener(v -> {
+            Prefs p = new Prefs(this);
+            p.setHistoryJson(History.remove(p.historyJson(), it.url));
+            refreshHome();
+            say("已删除这条记录");
+            return true;
+        });
+        return row;
+    }
+
+    /** 从封面采样主色：缩小后取高饱和像素求平均，再提亮保证在深色底上可读。 */
+    private static int extractAccent(Bitmap bmp) {
+        try {
+            Bitmap small = Bitmap.createScaledBitmap(bmp, 24, 24, false);
+            long r = 0, g = 0, b = 0, n = 0;
+            for (int y = 0; y < small.getHeight(); y++) {
+                for (int x = 0; x < small.getWidth(); x++) {
+                    int c = small.getPixel(x, y);
+                    int cr = android.graphics.Color.red(c);
+                    int cg = android.graphics.Color.green(c);
+                    int cb = android.graphics.Color.blue(c);
+                    int max = Math.max(cr, Math.max(cg, cb));
+                    int min = Math.min(cr, Math.min(cg, cb));
+                    int sat = max == 0 ? 0 : (max - min) * 255 / max;
+                    if (sat < 45 || max < 60 || max > 245) continue; // 跳过灰/黑/白
+                    r += cr; g += cg; b += cb; n++;
+                }
+            }
+            if (n == 0) return 0;
+            int ar = (int) (r / n), ag = (int) (g / n), ab = (int) (b / n);
+            // 提亮到与深色背景有足够对比（向 0xFF 靠拢 35%）
+            ar = ar + (255 - ar) * 35 / 100;
+            ag = ag + (255 - ag) * 35 / 100;
+            ab = ab + (255 - ab) * 35 / 100;
+            return android.graphics.Color.rgb(ar, ag, ab);
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    private static String relTime(long at) {
+        long d = System.currentTimeMillis() - at;
+        if (d < 60_000) return "刚刚";
+        if (d < 3_600_000) return (d / 60_000) + " 分钟前";
+        if (d < 86_400_000) return (d / 3_600_000) + " 小时前";
+        if (d < 7 * 86_400_000) return (d / 86_400_000) + " 天前";
+        return new java.text.SimpleDateFormat("MM-dd", java.util.Locale.US).format(new java.util.Date(at));
+    }
+
+    private void say(String text) {
+        hint.setText(text == null ? "" : text);
+        boolean err = text != null && (text.startsWith("失败") || text.contains("失败") || text.contains("错误"));
+        hint.setTextColor(err ? ui.danger : ui.muted);
+    }
+
+    private String clipText() {
+        try {
+            ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm != null && cm.hasPrimaryClip() && cm.getPrimaryClip() != null
+                    && cm.getPrimaryClip().getItemCount() > 0) {
+                CharSequence cs = cm.getPrimaryClip().getItemAt(0).coerceToText(this);
+                return cs == null ? "" : cs.toString().trim();
+            }
+        } catch (Exception ignored) {
+        }
+        return "";
+    }
+
+    private static final java.util.regex.Pattern LINK_TOKEN =
+            java.util.regex.Pattern.compile("(https?://\\S+)|(BV[0-9A-Za-z]{10})");
+
+    /** 从一整段剪贴板文本里挑出链接；找不到返回 null。 */
+    private static String extractLink(String s) {
+        String link = Engine.firstLink(s);
+        if (link != null) return link;
+        java.util.regex.Matcher m = LINK_TOKEN.matcher(s == null ? "" : s);
+        return m.find() ? m.group() : null;
+    }
+
+    /** 启动时：剪贴板里已经有 B 站链接就直接解析。 */
+    private void readClipboard() {
+        // 只填进输入框，不自动解析（要手动点「解析」）
+        String link = extractLink(clipText());
+        if (link != null) input.setText(link);
+    }
+
+    private void pasteFromClipboard() {
+        String s = clipText();
+        if (s.isEmpty()) {
+            say("剪贴板是空的");
+            input.requestFocus();
+            return;
+        }
+        String link = extractLink(s);
+        input.setText(link != null ? link : s);
+        input.setSelection(input.getText().length());
+        if (link == null) {
+            say("没识别到链接，已原样粘贴");
+        } else {
+            say("已粘贴，点「解析」开始");
+        }
+        input.requestFocus();
+    }
+
+    // ---------------- 进度 ----------------
+
+    private void showProgress(int pct, String stage, String detail) {
+        boolean wasGone = progressPanel.getVisibility() != View.VISIBLE;
+        progressPanel.setVisibility(View.VISIBLE);
+        if (wasGone) animateIn(progressPanel);
+        progressStage.setText(stage);
+        progressPct.setText(pct + "%");
+        boolean hasDetail = detail != null && !detail.isEmpty();
+        progressDetail.setText(hasDetail ? detail : "");
+        progressDetail.setVisibility(hasDetail ? View.VISIBLE : View.GONE);
+        progressStrip.setProgress(pct);
+    }
+
+    private void hideProgress() {
+        progressPanel.setVisibility(View.GONE);
+        progressStrip.reset();
+    }
+
+    /** 内容出现时淡入 + 上移，避免硬切。 */
+    private void animateIn(View v) {
+        v.setAlpha(0f);
+        v.setTranslationY(ui.dp(10));
+        v.animate().alpha(1f).translationY(0f).setDuration(240).start();
+    }
+
+    /** 解析期间锁住解析按钮和历史 chips（带淡入淡出）。 */
+    private void lockUi(boolean locked) {
+        if (parseBtn != null) {
+            parseBtn.animate().alpha(locked ? 0.45f : 1f).setDuration(180).start();
+            parseBtn.setEnabled(!locked);
+        }
+    }
+
+    // ---------------- 解析 ----------------
+
+    private void startParse(String text) {
+        if (busy) return;
+        lastLink = text == null ? "" : text.trim();
+        if (text == null || text.trim().isEmpty()) {
+            say("请先粘贴链接");
+            return;
+        }
+        hideProgress();
+        busy = true;
+        lockUi(true);
+        say("");
+        showSkeleton(true);
+        if (homeBox != null) homeBox.setVisibility(View.GONE);
+        final Prefs prefs = new Prefs(this);
+        pool.execute(() -> {
+            try {
+                final Parsed r = Engine.parseAuto(text, prefs);
+                main.post(() -> applyParsed(r));
+            } catch (Exception e) {
+                String msg = Net.describe(e);
+                main.post(() -> {
+                    showSkeleton(false);
+                    if (homeBox != null) homeBox.setVisibility(View.VISIBLE);
+                    say(msg);
+                    busy = false;
+                    setButtonsEnabled(true);
+                    lockUi(false);
+                });
+            }
+        });
+    }
+
+    /** 用「·」连接若干片段，空列表返回空串。 */
+    private static String joinDot(List<String> parts) {
+        StringBuilder sb = new StringBuilder();
+        for (String p : parts) {
+            if (p == null || p.isEmpty()) continue;
+            if (sb.length() > 0) sb.append("  ·  ");
+            sb.append(p);
+        }
+        return sb.toString();
+    }
+
+    /** 一行骨架：左边按比例呼吸的灰条，右边留白。 */
+    private View skelRow(float ratio, float heightDp) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rlp.topMargin = ui.dp(10);
+        row.setLayoutParams(rlp);
+
+        View bar = new View(this);
+        bar.setBackground(ui.round(ui.surfaceContainerHigh, 6));
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(0, ui.dp(heightDp));
+        blp.weight = Math.max(0.01f, ratio);
+        row.addView(bar, blp);
+
+        View filler = new View(this);
+        LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(0, 1);
+        flp.weight = Math.max(0.01f, 1f - ratio);
+        row.addView(filler, flp);
+
+        android.animation.ObjectAnimator a =
+                android.animation.ObjectAnimator.ofFloat(bar, "alpha", 1f, 0.4f);
+        a.setDuration(760);
+        a.setRepeatMode(android.animation.ValueAnimator.REVERSE);
+        a.setRepeatCount(android.animation.ValueAnimator.INFINITE);
+        a.start();
+        skAnims.add(a);
+        return row;
+    }
+
+    private void showSkeleton(boolean show) {
+        if (skeletonBox == null) return;
+        skeletonBox.setVisibility(show ? View.VISIBLE : View.GONE);
+        if (show) {
+            resultBox.setVisibility(View.GONE);
+        } else {
+            for (android.animation.ObjectAnimator a : skAnims) a.cancel();
+        }
+    }
+
+    private void applyParsed(Parsed r) {
+        // 之前这里的封面要等新图下载完才换，用户会先看到上一条的封面 —— 先清掉再重载
+        cover.setImageDrawable(null);
+        loadCover(r.cover);
+        current = r;
+
+        // 记一条历史（url 去重、最多 12 条），失败不影响解析结果
+        try {
+            Prefs prefs = new Prefs(this);
+            History.Item it = new History.Item();
+            it.url = lastLink;
+            it.title = r.title;
+            it.platform = r.platform;
+            it.cover = r.cover;
+            it.at = System.currentTimeMillis();
+            prefs.setHistoryJson(History.add(prefs.historyJson(), it, 12));
+        } catch (Throwable ignored) {
+        }
+        currentTitle = r.title;
+        currentPic = r.cover;
+        qualities = r.qualities;
+        boolean gallery = "images".equals(r.kind) && r.images != null && !r.images.isEmpty();
+
+        String platformLabel = Engine.platformLabel(r.platform);
+        videoTitle.setText(r.title.isEmpty() ? platformLabel + "作品" : r.title);
+
+        // 主行：作者 + 平台徽章（官方图标 + 平台软色）
+        authorName.setText(r.author.isEmpty() ? platformLabel : r.author);
+        badgeHolder.removeAllViews();
+        badgeHolder.addView(ui.platformBadge(r.platform, platformLabel));
+
+        // 参数行：只放用户关心的数字，接口/内核挪到次级操作行
+        List<String> facts = new ArrayList<>();
+        if (gallery) {
+            facts.add("图文 " + r.images.size() + " 张");
+            if (r.audioUrl != null && !r.audioUrl.isEmpty()) facts.add("含背景音乐");
+        } else {
+            if (r.durationMs > 0) facts.add(fmtDur(r.durationMs / 1000));
+            if (r.width > 0 && r.height > 0) facts.add(r.width + "×" + r.height);
+        }
+        if (r.isDash()) facts.add(r.bvid);
+        videoMeta.setText(joinDot(facts));
+
+        if (r.isDash()) {
+            qualityBox.setVisibility(View.VISIBLE);
+            fillQualities(r.qualities);
+        } else {
+            qualityBox.setVisibility(View.GONE);
+            fillQualities(new ArrayList<>());
+        }
+
+        ProviderInfo used = Engine.providerById(r.providerId);
+        StringBuilder via = new StringBuilder();
+        if (used != null) via.append(used.name);
+        if (r.coreVersion > 0) {
+            if (via.length() > 0) via.append(" · ");
+            via.append("内核 v").append(r.coreVersion);
+        }
+        if (via.length() > 0) via.append(" · ");
+        via.append("长按封面更多操作");
+        viaText.setText(via.toString());
+
+        playBtn.setVisibility(View.VISIBLE);
+        playBtn.setText(gallery ? "查看图集" : "播放");
+        downloadBtn.setText(gallery ? "保存 " + r.images.size() + " 张图" : "下载");
+
+        showSkeleton(false);
+        if (homeBox != null) homeBox.setVisibility(View.GONE);
+        resultBox.setVisibility(View.VISIBLE);
+        animateIn(resultBox);
+        busy = false;
+        setButtonsEnabled(true);
+        lockUi(false);
+        if (gallery) say("解析完成（图文，可保存原图）");
+        else say(r.isDash() ? "解析完成" : "解析完成（单文件）");
+    }
+
+    private void fillQualities(List<Quality> qs) {
+        chipRow.removeAllViews();
+        selectedChip = -1;
+        if (qs.isEmpty()) return;
+        for (int i = 0; i < qs.size(); i++) {
+            Quality q = qs.get(i);
+            String label = q.label + (q.frameRate != null && q.frameRate.contains("60") ? " 60" : "");
+            TextView chip = ui.filterChip(label, false);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.rightMargin = ui.dp(6);
+            final int index = i;
+            chip.setOnClickListener(v -> selectChip(index));
+            chipRow.addView(chip, lp);
+        }
+        selectChip(0);
+    }
+
+    private void selectChip(int index) {
+        if (index < 0 || index >= qualities.size()) return;
+        selectedChip = index;
+        qn = qualities.get(index).qn;
+        Prefs.get(this).setQn(qn);
+        for (int i = 0; i < chipRow.getChildCount(); i++) {
+            TextView c = (TextView) chipRow.getChildAt(i);
+            boolean on = i == index;
+            c.setBackground(on ? ui.round(ui.secondaryContainer, 8)
+                    : ui.outline(android.graphics.Color.TRANSPARENT, 8, ui.line));
+            c.setTextColor(on ? ui.onSecondaryContainer : ui.ink2);
+        }
+    }
+
+    private void setButtonsEnabled(boolean on) {
+        playBtn.setEnabled(on);
+        downloadBtn.setEnabled(on);
+        playBtn.setAlpha(on ? 1f : 0.45f);
+        downloadBtn.setAlpha(on ? 1f : 0.45f);
+    }
+
+    private LinearLayout.LayoutParams chipLp() {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.rightMargin = ui.dp(6);
+        return lp;
+    }
+
+    private TextView moreChip(String label, Runnable action) {
+        TextView chip = ui.assistChip(label);
+        chip.setOnClickListener(v -> action.run());
+        return chip;
+    }
+
+    /** 长按封面弹出的操作面板（替代原来拥挤的滚动 chip 行）。 */
+    private void showCoverActions() {
+        if (current == null) {
+            say("先解析一条视频");
+            return;
+        }
+        final android.app.Dialog sheet = new android.app.Dialog(this);
+        sheet.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setBackground(ui.round(ui.surfaceContainer, 20));
+        panel.setPadding(ui.dp(16), ui.dp(12), ui.dp(16), ui.dp(12));
+
+        TextView title = ui.text("封面与链接", 14, ui.ink, true);
+        title.setPadding(ui.dp(4), ui.dp(4), ui.dp(4), ui.dp(10));
+        panel.addView(title);
+
+        String[][] actions = {
+                {"复制视频链接", "复制解析出的播放直链"},
+                {"下载封面", "保存封面到下载目录"},
+                {"复制封面链接", "复制封面原图地址"}
+        };
+        final Runnable[] runs = {
+                this::copyVideoLink, this::downloadCover, this::copyCoverLink
+        };
+        for (int i = 0; i < actions.length; i++) {
+            final Runnable run = runs[i];
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.VERTICAL);
+            row.setPadding(ui.dp(10), ui.dp(10), ui.dp(10), ui.dp(10));
+            row.setBackground(ui.rippleBg(10));
+            row.addView(ui.text(actions[i][0], 14, ui.ink, true));
+            row.addView(ui.text(actions[i][1], 11.5f, ui.muted, false));
+            row.setOnClickListener(v -> {
+                sheet.dismiss();
+                run.run();
+            });
+            panel.addView(row);
+            if (i < actions.length - 1) panel.addView(ui.divider());
+        }
+
+        sheet.setContentView(panel);
+        android.view.Window w = sheet.getWindow();
+        if (w != null) {
+            w.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT));
+            android.view.WindowManager.LayoutParams lp = w.getAttributes();
+            lp.width = (int) (getResources().getDisplayMetrics().widthPixels * 0.9f);
+            lp.gravity = Gravity.CENTER;
+            w.setAttributes(lp);
+        }
+        if (isFinishing() || isDestroyed()) return;
+        sheet.show();
+    }
+
+    private void copyText(String s) {
+        ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+        if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("链接", s));
+    }
+
+    /** 复制当前视频直链（DASH 下是纯画面轨）。 */
+    private void copyVideoLink() {
+        if (busy || current == null) {
+            say("先解析一条视频");
+            return;
+        }
+        if ("images".equals(current.kind) && current.images != null && !current.images.isEmpty()) {
+            StringBuilder sb = new StringBuilder();
+            for (String u : current.images) {
+                if (sb.length() > 0) sb.append("\n");
+                sb.append(u);
+            }
+            copyText(sb.toString());
+            say("已复制 " + current.images.size() + " 张原图链接");
+            return;
+        }
+        if (!current.isDash()) {
+            copyText(current.fileUrl);
+            say("已复制视频直链（几小时后过期）");
+            return;
+        }
+        busy = true;
+        setButtonsEnabled(false);
+        say("获取视频直链…");
+        final String bv = current.bvid;
+        final long fcid = current.cid;
+        final int fqn = qn;
+        pool.execute(() -> {
+            try {
+                JSONObject data = Engine.getPlayUrl(bv, fcid, fqn);
+                String url = null;
+                JSONObject dash = data.optJSONObject("dash");
+                if (dash != null) {
+                    url = Engine.pickStream(dash, fqn).videoUrl;
+                } else {
+                    JSONArray durl = data.optJSONArray("durl");
+                    if (durl != null && durl.length() > 0) url = durl.optJSONObject(0).optString("url", "");
+                }
+                if (url == null || url.isEmpty()) throw new Exception("没有可复制的视频地址");
+                final String fUrl = url;
+                main.post(() -> {
+                    copyText(fUrl);
+                    busy = false;
+                    setButtonsEnabled(true);
+                    say("已复制视频直链（纯画面，约 2 小时后过期）");
+                });
+            } catch (Exception e) {
+                String msg = Net.describe(e);
+                main.post(() -> {
+                    busy = false;
+                    setButtonsEnabled(true);
+                    say("复制失败：" + msg);
+                });
+            }
+        });
+    }
+
+    private void downloadCover() {
+        if (busy || currentPic.isEmpty()) return;
+        busy = true;
+        setButtonsEnabled(false);
+        say("下载封面…");
+        final String url = currentPic;
+        final String name = (currentTitle.isEmpty() ? "bilibili" : currentTitle) + "_封面";
+        pool.execute(() -> {
+            try {
+                Downloader.saveImage(this, url, name);
+                main.post(() -> {
+                    busy = false;
+                    setButtonsEnabled(true);
+                    say("封面已保存到「下载/BiliParser」");
+                });
+            } catch (Exception e) {
+                String msg = Net.describe(e);
+                main.post(() -> {
+                    busy = false;
+                    setButtonsEnabled(true);
+                    say("封面保存失败：" + msg);
+                });
+            }
+        });
+    }
+
+    private void copyCoverLink() {
+        if (currentPic.isEmpty()) {
+            say("还没有封面地址");
+            return;
+        }
+        copyText(currentPic);
+        say("已复制封面原图链接");
+    }
+
+    private void loadCover(String url) {
+        if (url == null || url.isEmpty()) return;
+        Bitmap hit = coverCache.get(url);
+        if (hit != null) {
+            cover.setAlpha(1f);
+            cover.setImageBitmap(hit);
+            return;
+        }
+        final int gen = ++coverGen;
+        pool.execute(() -> {
+            Bitmap bmp = fetchBitmap(url);
+            if (bmp != null) {
+                coverCache.put(url, bmp);
+                Bitmap fb = bmp;
+                final int accent = new Prefs(this).dynamicColor() ? extractAccent(fb) : 0;
+                main.post(() -> {
+                    if (gen != coverGen) return;
+                    cover.setImageBitmap(fb);
+                    cover.setAlpha(0f);
+                    cover.animate().alpha(1f).setDuration(320).start();
+                    if (accent != 0 && progressStrip != null) {
+                        progressStrip.setFillColor(accent);
+                        progressPct.setTextColor(accent);
+                    }
+                });
+            }
+        });
+    }
+
+
+    private Bitmap fetchBitmap(String url) {
+        try {
+            HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+            c.setRequestProperty("User-Agent", Engine.uaFor(url));
+            String ref = Engine.refererFor(url);
+            if (ref != null) c.setRequestProperty("Referer", ref);
+            c.setConnectTimeout(10000);
+            c.setReadTimeout(10000);
+            c.setInstanceFollowRedirects(true);
+            InputStream in = c.getInputStream();
+            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[16384];
+            int n, total = 0;
+            while ((n = in.read(buf)) > 0) {
+                total += n;
+                if (total > 12 * 1024 * 1024) break;
+                bos.write(buf, 0, n);
+            }
+            in.close();
+            c.disconnect();
+            byte[] data = bos.toByteArray();
+
+            BitmapFactory.Options o = new BitmapFactory.Options();
+            o.inJustDecodeBounds = true;
+            BitmapFactory.decodeByteArray(data, 0, data.length, o);
+            int sample = 1;
+            while (o.outWidth / (sample * 2) >= 720 && o.outHeight / (sample * 2) >= 360) sample *= 2;
+            o.inJustDecodeBounds = false;
+            o.inSampleSize = sample;
+            return BitmapFactory.decodeByteArray(data, 0, data.length, o);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    // ---------------- 更新 ----------------
+
+    private void openUpdate() {
+        startActivity(new Intent(this, UpdateActivity.class));
+    }
+
+    private void refreshUpdateDot() {
+        if (updateDot == null) return;
+        Updater.Info info = Updater.cached(this);
+        boolean show = info != null && info.newerThan(Updater.installedCode(this))
+                && Prefs.get(this).skippedVersion() != info.versionCode;
+        updateDot.setVisibility(show ? View.VISIBLE : View.GONE);
+    }
+
+    /** 启动先看缓存清单（能秒弹），再后台静默刷新一次。 */
+    private void checkUpdateOnLaunch() {
+        refreshUpdateDot();
+        Updater.Info cachedInfo = Updater.cached(this);
+        if (cachedInfo != null) maybeShowUpdateDialog(cachedInfo);
+        updatePool.execute(() -> {
+            // 解析内核：有新版就下载、校验、立即启用，全程不用安装
+            try {
+                final int appliedCore = Updater.checkAndApplyCore(this);
+                if (appliedCore > 0) {
+                    main.post(() -> {
+                        say("解析内核已更新到 v" + appliedCore + "（免安装，已生效）");
+                        refreshUpdateDot();
+                    });
+                }
+            } catch (Exception ignored) {
+                // 内核检查失败不打扰用户
+            }
+            long lastCheck = Prefs.get(this).updateCheckAt();
+            boolean due = lastCheck == 0
+                    || System.currentTimeMillis() - lastCheck > 24L * 3600 * 1000;
+            if (!due) {
+                // 一天内已查过：只用缓存，不重复打 raw
+                if (Updater.cached(this) != null) main.post(this::refreshUpdateDot);
+                return;
+            }
+            try {
+                final Updater.Info info = Updater.fetch(Updater.source(this));
+                Updater.cache(this, info);
+                main.post(() -> {
+                    refreshUpdateDot();
+                    maybeShowUpdateDialog(info);
+                });
+            } catch (Exception ignored) {
+                // 静默失败：没网 / 源没配好时都不打扰用户
+            }
+        });
+    }
+
+    private void maybeShowUpdateDialog(final Updater.Info info) {
+        if (info == null || updateDialogShown) return;
+        if (!info.newerThan(Updater.installedCode(this))) return;
+        if (Prefs.get(this).skippedVersion() == info.versionCode) return;
+        updateDialogShown = true;
+        StringBuilder msg = new StringBuilder();
+        msg.append("当前 v").append(Updater.installedName(this));
+        msg.append("  →  新版 v").append(info.versionName)
+                .append("（").append(info.versionCode).append("）");
+        if (!info.sizeLabel().isEmpty()) msg.append("  ·  ").append(info.sizeLabel());
+        if (!info.changelog.isEmpty()) msg.append("\n\n").append(info.changelog);
+        ui.dialog("发现新版本", msg.toString(), "去更新", this::openUpdate, "稍后");
+    }
+
+    // ---------------- 播放 ----------------
+
+    private void startPlay() {
+        if (busy || current == null) return;
+        // 图文：进图集界面（网格 + 骨架屏 + 大图查看）
+        if ("images".equals(current.kind) && current.images != null && !current.images.isEmpty()) {
+            openGallery();
+            return;
+        }
+        if (!current.isDash()) {
+            Stream simple = new Stream();
+            simple.videoUrl = current.fileUrl;
+            simple.audioUrl = null;
+            playStream(simple);
+            return;
+        }
+        busy = true;
+        setButtonsEnabled(false);
+        say("获取播放地址…");
+        final String bv = current.bvid;
+        final long fcid = current.cid;
+        final int fqn = qn;
+        pool.execute(() -> {
+            try {
+                JSONObject data = Engine.getPlayUrl(bv, fcid, fqn);
+                Stream stream = resolveStream(data);
+                main.post(() -> {
+                    busy = false;
+                    setButtonsEnabled(true);
+                    playStream(stream);
+                });
+            } catch (Exception e) {
+                String msg = Net.describe(e);
+                main.post(() -> {
+                    busy = false;
+                    setButtonsEnabled(true);
+                    say("播放失败：" + msg);
+                });
+            }
+        });
+    }
+
+    private void openGallery() {
+        if (current == null || current.images == null || current.images.isEmpty()) return;
+        Intent it = new Intent(this, GalleryActivity.class);
+        it.putStringArrayListExtra(GalleryActivity.EXTRA_IMAGES, new ArrayList<>(current.images));
+        it.putExtra(GalleryActivity.EXTRA_TITLE, currentTitle);
+        it.putExtra(GalleryActivity.EXTRA_AUDIO, current.audioUrl == null ? "" : current.audioUrl);
+        try {
+            startActivity(it);
+        } catch (Exception e) {
+            say("打不开图集：" + (e.getMessage() == null ? e.toString() : e.getMessage()));
+        }
+    }
+
+    private void playStream(Stream s) {
+        Intent it = new Intent(this, PlayerActivity.class);
+        it.putExtra(PlayerActivity.EXTRA_VIDEO, s.videoUrl);
+        it.putExtra(PlayerActivity.EXTRA_AUDIO, s.audioUrl);
+        it.putExtra(PlayerActivity.EXTRA_TITLE, currentTitle);
+        // X / 推特的「动图」是无声 mp4，按 gif 处理：自动循环，不出「播放结束」
+        it.putExtra(PlayerActivity.EXTRA_LOOP, current != null && "gif".equals(current.kind));
+        try {
+            startActivity(it);
+        } catch (Exception e) {
+            say("打不开播放器：" + (e.getMessage() == null ? e.toString() : e.getMessage()));
+        }
+    }
+
+    // ---------------- 下载 ----------------
+
+    private void enqueueDownload(Parsed r, int qn, String name) {
+        try {
+            org.json.JSONObject o = new org.json.JSONObject();
+            o.put("title", name);
+            o.put("kind", r.kind);
+            o.put("fileUrl", r.fileUrl == null ? "" : r.fileUrl);
+            o.put("bvid", r.bvid == null ? "" : r.bvid);
+            o.put("cid", r.cid);
+            o.put("qn", qn);
+            org.json.JSONArray imgs = new org.json.JSONArray();
+            if (r.images != null) {
+                for (String u : r.images) imgs.put(u);
+            }
+            o.put("images", imgs);
+            Intent it = new Intent(this, DownloadService.class);
+            it.putExtra(DownloadService.EXTRA_JSON, o.toString());
+            if (Build.VERSION.SDK_INT >= 26) startForegroundService(it);
+            else startService(it);
+            showProgress(0, "排队中…", "");
+            main.post(pollDownload);
+        } catch (Exception e) {
+            say("起后台下载失败：" + Net.describe(e));
+        }
+    }
+
+    /** Android 13+ 通知权限需运行时申请，否则前台服务无可见通知、容易被系统杀掉。 */
+    private void ensureNotificationPermission() {
+        if (android.os.Build.VERSION.SDK_INT < 33) return;
+        if (checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+                == android.content.pm.PackageManager.PERMISSION_GRANTED) return;
+        try {
+            requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, 1001);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void startDownload() {
+        if (busy || current == null) return;
+        ensureNotificationPermission();
+        busy = true;
+        setButtonsEnabled(false);
+        showProgress(0, "准备中…", "");
+        final Parsed r = current;
+        final int fqn = qn;
+        final String name = currentTitle.isEmpty() ? "video" : currentTitle;
+
+        enqueueDownload(r, qn, name);
+        busy = false;
+        setButtonsEnabled(true);
+        hideProgress();
+        say("下载在后台进行，可离开本页；完成会弹通知。");
+    }
+
+    /** 老视频只给 durl，没有 dash；两种都兜住，避免 pickStream 空指针。 */
+    private Stream resolveStream(JSONObject play) throws Exception {
+        if (play == null) throw new Exception("接口没有返回播放数据");
+        JSONObject dash = play.optJSONObject("dash");
+        if (dash != null) return Engine.pickStream(dash, qn);
+        JSONArray durl = play.optJSONArray("durl");
+        if (durl != null && durl.length() > 0) {
+            JSONObject first = durl.optJSONObject(0);
+            String url = first == null ? "" : first.optString("url", "");
+            if (url.isEmpty()) throw new Exception("没有可播放的地址");
+            Stream s = new Stream();
+            s.videoUrl = url;
+            s.audioUrl = null;
+            return s;
+        }
+        throw new Exception("没有拿到播放流（可能是付费/地区限制）");
+    }
+
+    private static String fmtDur(long sec) {
+        long h = sec / 3600, m = (sec % 3600) / 60, s = sec % 60;
+        return h > 0 ? String.format(Locale.US, "%d:%02d:%02d", h, m, s)
+                : String.format(Locale.US, "%d:%02d", m, s);
+    }
+}
