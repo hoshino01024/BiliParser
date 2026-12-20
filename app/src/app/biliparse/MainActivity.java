@@ -101,6 +101,8 @@ public class MainActivity extends Activity {
 
     private Button playBtn;
     private Button downloadBtn;
+    /** 混合媒体（视频+图片）才显示的第三个按钮：查看图集。 */
+    private Button galleryBtn;
     private Button parseBtn;
     /** 骨架屏上的「取消解析」按钮；解析中才显示。 */
     private Button cancelParseBtn;
@@ -152,6 +154,15 @@ public class MainActivity extends Activity {
                 input.setText(text);
                 startParse(text);
             }
+        } else if (getIntent() != null && Intent.ACTION_VIEW.equals(getIntent().getAction())) {
+            Uri data = getIntent().getData();
+            if (data != null) {
+                String url = data.toString();
+                input.setText(url);
+                startParse(url);
+            } else {
+                readClipboard();
+            }
         } else {
             readClipboard();
         }
@@ -173,6 +184,31 @@ public class MainActivity extends Activity {
             }
         }
         refreshUpdateDot();
+    }
+
+    /** 从其他 App 点链接跳进来时，singleTask 复用本 Activity 走这里。 */
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        if (intent == null) return;
+        String action = intent.getAction();
+        if (Intent.ACTION_VIEW.equals(action)) {
+            Uri data = intent.getData();
+            if (data != null) {
+                String url = data.toString();
+                input.setText(url);
+                startParse(url);
+            }
+        } else if (Intent.ACTION_SEND.equals(action)) {
+            String shared = intent.getStringExtra(Intent.EXTRA_TEXT);
+            if (shared != null && !shared.trim().isEmpty()) {
+                String link = extractLink(shared);
+                String text = link != null ? link : shared.trim();
+                input.setText(text);
+                startParse(text);
+            }
+        }
     }
 
     @Override
@@ -428,6 +464,14 @@ public class MainActivity extends Activity {
         lp1.rightMargin = ui.dp(8);
         btnRow.addView(playBtn, lp1);
 
+        galleryBtn = new Button(this);
+        galleryBtn.setText("图集");
+        ui.styleButton(galleryBtn, false);
+        LinearLayout.LayoutParams lpG = new LinearLayout.LayoutParams(0, ui.dp(44), 1f);
+        lpG.rightMargin = ui.dp(8);
+        galleryBtn.setVisibility(View.GONE);
+        btnRow.addView(galleryBtn, lpG);
+
         downloadBtn = new Button(this);
         downloadBtn.setText("下载");
         ui.styleButton(downloadBtn, false);
@@ -473,6 +517,7 @@ public class MainActivity extends Activity {
         progressPanel.addView(progressDetail);
 
         playBtn.setOnClickListener(v -> startPlay());
+        galleryBtn.setOnClickListener(v -> openGallery());
         downloadBtn.setOnClickListener(v -> startDownload());
 
         setContentView(scroll);
@@ -871,7 +916,8 @@ public class MainActivity extends Activity {
         currentTitle = r.title;
         currentPic = r.cover;
         qualities = r.qualities;
-        boolean gallery = "images".equals(r.kind) && r.images != null && !r.images.isEmpty();
+        boolean pureGallery = "images".equals(r.kind) && r.images != null && !r.images.isEmpty();
+        boolean mixed = r.mixed;
 
         String platformLabel = Engine.platformLabel(r.platform);
         videoTitle.setText(r.title.isEmpty() ? platformLabel + "作品" : r.title);
@@ -883,9 +929,12 @@ public class MainActivity extends Activity {
 
         // 参数行：只放用户关心的数字，接口/内核挪到次级操作行
         List<String> facts = new ArrayList<>();
-        if (gallery) {
+        if (pureGallery) {
             facts.add("图文 " + r.images.size() + " 张");
             if (r.audioUrl != null && !r.audioUrl.isEmpty()) facts.add("含背景音乐");
+        } else if (mixed) {
+            facts.add("视频 + " + r.images.size() + " 张图");
+            if (r.durationMs > 0) facts.add(fmtDur(r.durationMs / 1000));
         } else {
             if (r.durationMs > 0) facts.add(fmtDur(r.durationMs / 1000));
             if (r.width > 0 && r.height > 0) facts.add(r.width + "×" + r.height);
@@ -912,9 +961,19 @@ public class MainActivity extends Activity {
         via.append("长按封面更多操作");
         viaText.setText(via.toString());
 
-        playBtn.setVisibility(View.VISIBLE);
-        playBtn.setText(gallery ? "查看图集" : "播放");
-        downloadBtn.setText(gallery ? "保存 " + r.images.size() + " 张图" : "下载");
+        galleryBtn.setVisibility(mixed ? View.VISIBLE : View.GONE);
+
+        if (pureGallery) {
+            playBtn.setText("查看图集");
+            downloadBtn.setText("保存 " + r.images.size() + " 张图");
+        } else if (mixed) {
+            playBtn.setText("播放视频");
+            galleryBtn.setText("查看图集");
+            downloadBtn.setText("保存全部");
+        } else {
+            playBtn.setText("播放");
+            downloadBtn.setText(r.isDash() ? "下载" : "下载");
+        }
 
         showSkeleton(false);
         if (homeBox != null) homeBox.setVisibility(View.GONE);
@@ -923,7 +982,8 @@ public class MainActivity extends Activity {
         busy = false;
         setButtonsEnabled(true);
         lockUi(false);
-        if (gallery) say("解析完成（图文，可保存原图）");
+        if (pureGallery) say("解析完成（图文，可保存原图）");
+        else if (mixed) say("解析完成（视频 + " + r.images.size() + " 张图）");
         else say(r.isDash() ? "解析完成" : "解析完成（单文件）");
     }
 
@@ -961,8 +1021,10 @@ public class MainActivity extends Activity {
     private void setButtonsEnabled(boolean on) {
         playBtn.setEnabled(on);
         downloadBtn.setEnabled(on);
+        galleryBtn.setEnabled(on);
         playBtn.setAlpha(on ? 1f : 0.45f);
         downloadBtn.setAlpha(on ? 1f : 0.45f);
+        galleryBtn.setAlpha(on ? 1f : 0.45f);
     }
 
     private LinearLayout.LayoutParams chipLp() {
@@ -1382,11 +1444,24 @@ public class MainActivity extends Activity {
         final int fqn = qn;
         final String name = currentTitle.isEmpty() ? "video" : currentTitle;
 
-        enqueueDownload(r, qn, name);
+        // 混合媒体：视频 + 图片各起一个后台下载任务，用户点「保存全部」= 两边都保存
+        if (r.mixed && r.fileUrl != null && !r.fileUrl.isEmpty()
+                && r.images != null && !r.images.isEmpty()) {
+            enqueueDownload(r, qn, name);
+            // 把同一条解析结果"伪装"成纯图文，走 images 分支再起一个任务
+            Parsed imgOnly = new Parsed();
+            imgOnly.kind = "images";
+            imgOnly.images = r.images;
+            imgOnly.title = r.title;
+            imgOnly.platform = r.platform;
+            enqueueDownload(imgOnly, qn, name);
+        } else {
+            enqueueDownload(r, qn, name);
+        }
         busy = false;
         setButtonsEnabled(true);
-        hideProgress();
-        say("下载在后台进行，可离开本页；完成会弹通知。");
+        // 下载任务已经接管了进度条（轮询 DownloadService.pct），这里不 hide
+        say("下载已加入后台队列；进度显示在本页下方，完成会弹通知。");
     }
 
     /** 老视频只给 durl，没有 dash；两种都兜住，避免 pickStream 空指针。 */

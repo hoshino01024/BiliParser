@@ -928,9 +928,10 @@ public abstract class Provider {
                             p.width = (int) num(large, "w");
                             p.height = (int) num(large, "h");
                         }
-                    } else if (!thumb.isEmpty()) {
-                        imgs.add(thumb);
                     }
+                    // 混合媒体：推文里既有视频又有图片时，视频占 fileUrl 位，
+                    // 但图片 thumb 也应该追加进 imgs，供 UI 展示多入口。
+                    if (!thumb.isEmpty()) imgs.add(thumb);
                 } else if (!thumb.isEmpty()) {
                     imgs.add(thumb);
                 }
@@ -940,6 +941,10 @@ public abstract class Provider {
                 p.kind = "images";
                 p.images = imgs;
                 p.cover = imgs.get(0);
+            } else if (!imgs.isEmpty()) {
+                // 混合媒体：既有视频又有图片
+                p.images = imgs;
+                p.mixed = true;
             }
             return p;
         }

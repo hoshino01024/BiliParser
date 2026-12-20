@@ -35,6 +35,8 @@ public final class Parsed {
     public String audioUrl = "";
     /** 图集作品的作品类型，给界面决定按钮：atlas（多图）/ long（长图）/ mixed */
     public String galleryKind = "";
+    /** 混合媒体：同时有视频（fileUrl）和图片（images），X 推文会出现这种情况。 */
+    public boolean mixed = false;
 
     /** 由哪个内核解析出来的版本号（0 = 内置） */
     public int coreVersion = 0;
@@ -43,7 +45,8 @@ public final class Parsed {
         return dash != null;
     }
 
+    /** 纯图集（只有图片，没有视频）。混合媒体返回 false，让主按钮走视频入口。 */
     public boolean isGallery() {
-        return "images".equals(kind) && !images.isEmpty();
+        return "images".equals(kind) && !images.isEmpty() && !mixed;
     }
 }
