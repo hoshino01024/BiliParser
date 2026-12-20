@@ -329,7 +329,7 @@ public class UpdateActivity extends Activity {
         final String source = Updater.source(this);
         pool.execute(() -> {
             try {
-                Updater.Info info = Updater.fetch(source);
+                Updater.Info info = Updater.fetchVerified(this, source);
                 Updater.cache(this, info);
                 main.post(() -> {
                     busy = false;
@@ -367,6 +367,10 @@ public class UpdateActivity extends Activity {
         if (!info.sizeLabel().isEmpty()) sb.append("安装包约 ").append(info.sizeLabel());
         if (!sb.toString().isEmpty()) sb.append("  ·  ");
         sb.append("当前 v").append(Updater.installedName(this));
+        // 清单签名状态：自定义源可能没有签名（用户自己填的地址不由我们的公钥担保）
+        if (!info.signed) {
+            sb.append("  ·  清单未签名");
+        }
         sizeText.setText(sb.toString());
         changelogText.setText(info.changelog.isEmpty() ? "（清单里没有填更新内容）" : info.changelog);
         resultPanel.setVisibility(View.VISIBLE);

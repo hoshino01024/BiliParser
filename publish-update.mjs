@@ -8,6 +8,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
+import { signManifestText } from "./sign-manifest.mjs";
 
 const TOKEN = process.env.GITHUB_TOKEN;
 const REPO = process.env.REPO || "hoshino01024/BiliParser";
@@ -247,9 +248,10 @@ console.log("APK 已上传", assetJson.browser_download_url);
 
 // 3) 回写 update.json（清单里的 apkUrl 指向刚上传的资产）
 manifest.apkUrl = assetJson.browser_download_url;
-fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+// 签名后再写：App 用内置公钥验签，sha256 与文件同源不足以证明清单是我们发的
+const contentText = signManifestText(manifest);
+fs.writeFileSync(manifestPath, contentText);
 const contentPath = `${API}/repos/${REPO}/contents/update.json`;
-const contentText = JSON.stringify(manifest, null, 2);
 const cur = await gh(`${contentPath}?ref=${branchName}`);
 const message = `release: BiliParser ${manifest.versionName} (${manifest.versionCode})`;
 const base = {
@@ -319,9 +321,11 @@ if (fs.existsSync(coreJsonPath)) {
   } else {
     const dex = fs.readFileSync(dexPath);
     cj.url = `${RAW_BASE}/${REPO}/${branchName}/${dexName}`;
-    fs.writeFileSync(coreJsonPath, JSON.stringify(cj, null, 2));
+    // 内核是要动态加载执行的代码，清单必须签名（App 端验签不过会拒绝加载）
+    const coreText = signManifestText(cj);
+    fs.writeFileSync(coreJsonPath, coreText);
     await putRepoFile(dexName, dex, `core: ${dexName}`);
-    await putRepoFile("core.json", Buffer.from(JSON.stringify(cj, null, 2), "utf8"),
+    await putRepoFile("core.json", Buffer.from(coreText, "utf8"),
         `core: manifest v${cj.coreVersion}`);
     coreLocal = cj;
     console.log(`解析内核已发布 v${cj.coreVersion}（${dexName}，${dex.length} 字节）`);

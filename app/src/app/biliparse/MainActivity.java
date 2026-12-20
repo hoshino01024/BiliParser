@@ -1235,7 +1235,7 @@ public class MainActivity extends Activity {
                 return;
             }
             try {
-                final Updater.Info info = Updater.fetch(Updater.source(this));
+                final Updater.Info info = Updater.fetchVerified(this, Updater.source(this));
                 Updater.cache(this, info);
                 main.post(() -> {
                     refreshUpdateDot();

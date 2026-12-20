@@ -208,12 +208,16 @@ async function scenario(title, opts) {
     if (remote.versionCode !== localManifest.versionCode) problems.push("versionCode 不对：" + remote.versionCode);
     if (remote.versionName !== localManifest.versionName) problems.push("versionName 不对：" + remote.versionName);
     if (!/\/dl\/BiliParser\.apk/.test(remote.apkUrl)) problems.push("apkUrl 不是资产地址");
+    // 清单必须带签名：App 端用内置公钥验签，没签名会被直接拒绝更新
+    if (!remote.sig) problems.push("远端 update.json 没有签名（App 会拒绝）");
   }
   if (!remoteCore) problems.push("远端没有 core.json");
   else {
     if (remoteCore.coreVersion !== localCore.coreVersion) problems.push("coreVersion 不对：" + remoteCore.coreVersion);
     if (remoteCore.sha256 !== localCore.sha256) problems.push("core sha256 不一致");
     if (!/\/raw\/.+\/core-v\d+\.dex$/.test(remoteCore.url)) problems.push("内核 url 不对：" + remoteCore.url);
+    // 内核清单同样必须签名（它要被动态加载执行）
+    if (!remoteCore.sig) problems.push("远端 core.json 没有签名（App 会拒绝加载内核）");
   }
   if (!state.files[dexName]) problems.push("远端没有 " + dexName);
   else if (createHash("sha256").update(state.files[dexName]).digest("hex") !== localCore.sha256)

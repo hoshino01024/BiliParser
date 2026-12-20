@@ -15,7 +15,7 @@
     <application
         android:label="视频解析"
         android:icon="@mipmap/ic_launcher"
-        android:allowBackup="true"
+        android:allowBackup="false"
         android:supportsRtl="true"
         android:theme="@style/AppTheme">
 

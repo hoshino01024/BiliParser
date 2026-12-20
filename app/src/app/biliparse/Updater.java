@@ -61,6 +61,8 @@ public final class Updater {
         public String sha256 = "";
         public String changelog = "";
         public boolean force = false;
+        /** 清单是否通过签名校验（自定义源可能没签）。 */
+        public boolean signed = true;
         /** 原始 JSON，缓存用。 */
         public String raw = "";
 
@@ -151,6 +153,32 @@ public final class Updater {
         return info;
     }
 
+    /**
+     * 取清单并验签。
+     *
+     * <p>默认源必须验签通过 —— 那是官方发布通道，签名能证明清单确实是我们发的。
+     * 自定义源（用户自建镜像/图床）允许没有签名，但界面会提示这一点，
+     * 因为用户自己填的地址本来就不该由我们的公钥担保。
+     */
+    public static Info fetchVerified(Context c, String url) throws Exception {
+        String body = getText(url);
+        if (body.startsWith("<")) throw new Exception("更新源返回的是网页，不是 JSON");
+        if (!ManifestSig.verify(body)) {
+            if (isCustomSource(c)) {
+                // 自定义源没有签名：允许，但记账（界面会显示「未签名」）
+                Info info = parse(body);
+                info.raw = body;
+                info.signed = false;
+                return info;
+            }
+            throw new Exception("更新清单签名校验失败，已拒绝（可能是网络被劫持或源被篡改）");
+        }
+        Info info = parse(body);
+        info.raw = body;
+        info.signed = true;
+        return info;
+    }
+
     // ---------------- 解析内核（core.dex，免安装热更） ----------------
 
     public static class CoreInfo {
@@ -160,6 +188,8 @@ public final class Updater {
         public long size = 0;
         public String sha256 = "";
         public String changelog = "";
+        /** 清单是否通过签名校验（自定义源可能没签）。 */
+        public boolean signed = true;
     }
 
     /** 内核清单地址：默认跟更新清单同目录的 core.json。 */
@@ -173,7 +203,19 @@ public final class Updater {
     public static CoreInfo fetchCore(Context c) throws Exception {
         String body = getText(coreSource(c));
         if (body.startsWith("<")) throw new Exception("内核清单返回的是网页，不是 JSON");
-        return parseCore(body);
+        // 内核是要动态加载执行的代码，签名是唯一能证明「这份清单是我们发的」的手段。
+        // sha256 与内核文件同源，攻破源就能一起换掉；签名必须用不在源上的私钥才有意义。
+        if (!ManifestSig.verify(body)) {
+            if (isCustomSource(c)) {
+                CoreInfo ci = parseCore(body);
+                ci.signed = false;
+                return ci;
+            }
+            throw new Exception("内核清单签名校验失败，已拒绝加载");
+        }
+        CoreInfo ci = parseCore(body);
+        ci.signed = true;
+        return ci;
     }
 
     public static CoreInfo parseCore(String json) throws Exception {
@@ -229,6 +271,11 @@ public final class Updater {
         }
         File dir = new File(c.getFilesDir(), "core");
         if (!dir.exists() && !dir.mkdirs()) throw new Exception("无法创建内核目录");
+
+        // 内核是要动态执行的代码，域名也要限制：签名的清单不能指向任意地址
+        if (info.signed && !apkHostAllowed(info.url)) {
+            throw new Exception("内核地址不在允许的域名列表里，已拒绝下载");
+        }
 
         File tmp = new File(dir, "core-" + info.coreVersion + ".tmp");
         downloadTo(info.url, tmp, info.size, info.sha256);
@@ -313,6 +360,10 @@ public final class Updater {
         i.changelog = str(j, "changelog", str(j, "notes", ""));
         i.force = j.optBoolean("force", false);
         if (i.versionCode <= 0) throw new Exception("清单里没有 versionCode");
+        // APK 是要装到用户手机上的东西，没有 sha256 就等于不校验：
+        // 清单被劫持就能让用户装上另一个包。强制要求校验值。
+        if (i.sha256.isEmpty()) throw new Exception("清单里没有 sha256，拒绝安装无法校验的 APK");
+        if (!i.sha256.matches("[0-9a-f]{64}")) throw new Exception("清单里的 sha256 格式不对");
         return i;
     }
 
@@ -349,9 +400,39 @@ public final class Updater {
         return new File(dir, "BiliParser-" + versionCode + ".apk");
     }
 
+    /**
+     * 允许下载安装包的域名。
+     *
+     * <p>签名保证「清单是我们发的」，但清单里的 apkUrl 仍可能指向任意地址 ——
+     * 限制一下域名，能挡掉「清单被改后指向攻击者服务器」这条路（虽然有签名时这已经很难）。
+     * 自定义更新源的用户自己填地址，不受此限制（他们自己负责）。
+     */
+    private static final String[] APK_HOSTS = {
+            "github.com", "www.github.com",
+            "objects.githubusercontent.com",
+            "release-assets.githubusercontent.com",
+            "raw.githubusercontent.com",
+            "ghproxy.net", "gh-proxy.com", "mirror.ghproxy.com", "ghfast.top",
+    };
+
+    static boolean apkHostAllowed(String url) {
+        if (url == null) return false;
+        String u = url.toLowerCase(Locale.US);
+        for (String h : APK_HOSTS) {
+            if (u.contains("//" + h + "/") || u.contains("//" + h + ":") || u.endsWith("//" + h)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** 下载 APK，校验大小和 sha256（清单给了就校验）。网络抖动或校验失败最多试 3 次。 */
     public static File download(Context c, Info info, File dest, Progress cb) throws Exception {
         if (info.apkUrl.isEmpty()) throw new Exception("清单里没有 apkUrl");
+        // 自定义更新源由用户自己负责域名；官方清单只允许从已知域名下载
+        if (info.signed && !apkHostAllowed(info.apkUrl)) {
+            throw new Exception("安装包地址不在允许的域名列表里，已拒绝下载");
+        }
         Exception last = null;
         for (int attempt = 1; attempt <= 3; attempt++) {
             try {
@@ -399,12 +480,16 @@ public final class Updater {
             dest.delete();
             throw new Exception("安装包大小不对（" + actual + " / " + info.size + "）");
         }
-        if (!info.sha256.isEmpty()) {
-            String actual = sha256(dest);
-            if (!actual.equalsIgnoreCase(info.sha256)) {
-                dest.delete();
-                throw new Exception("安装包校验失败，文件可能被改过");
-            }
+        // sha256 在 parse() 里已强制要求，这里仍做一次防御性判断，
+        // 免得以后有人改了解析逻辑，这里悄悄变成「不校验」。
+        if (info.sha256.isEmpty()) {
+            dest.delete();
+            throw new Exception("安装包没有校验值，拒绝安装");
+        }
+        String actual = sha256(dest);
+        if (!actual.equalsIgnoreCase(info.sha256)) {
+            dest.delete();
+            throw new Exception("安装包校验失败，文件可能被改过");
         }
         return dest;
     }
