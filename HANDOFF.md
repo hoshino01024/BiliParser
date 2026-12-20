@@ -5,7 +5,7 @@
 
 ## 一句话现状
 
-- **APK**：`/sdcard/Download/DSH-Go/BiliParser.apk`，**v3.0.0 / versionCode 26**，内置内核 v8，约 142KB。签名不变，覆盖安装。**含第 6~7 轮全部修复 + 清单签名机制。**
+- **APK**：`/sdcard/Download/DSH-Go/BiliParser.apk`，**v3.1.0 / versionCode 27**，内置内核 v8，约 142KB。签名不变，覆盖安装。**含 v3.0.0 + v3.1.0 全部修复。**
 - **热更内核**：`core-v8.dex`（56KB）+ 已签名的 `core.json` **已发布**（线上校验通过；v3.0.0 重建后字节与线上完全一致 → 构建可复现性实测通过）。老用户（内置 v7）热更 v8 才生效；新包内置 v8 后 v8 热更包会被忽略。
 - **源码**：`/root/workspace/bili-android`（main 分支，工作树 clean）；网页版 `/root/workspace/bili-parser`（已推送，2 个提交上线）。
 - **入库范围**：源码 + `tools/`（build.sh 等构建脚本）+ `test/`（离线单测）+ 本文档都在仓库里；
