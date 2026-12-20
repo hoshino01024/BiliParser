@@ -8,6 +8,7 @@
 - **APK**：`/sdcard/Download/DSH-Go/BiliParser.apk`，v2.9.0 / versionCode 25，内置内核 v8，约 142KB。签名不变，覆盖安装。**含第 6 轮全部修复 + 清单签名机制。**
 - **热更内核**：`core-v8.dex`（56KB）+ 已签名的 `core.json` 已生成在 DSH-Go，**未发布**（GitHub token 已撤销，推不上去）。老用户（内置 v7）热更 v8 才生效；新包内置 v8 后 v8 热更包会被忽略。
 - **源码**：`/root/workspace/bili-android`（已 git init，main 分支，工作树 clean）；网页版 `/root/workspace/bili-parser`（2 个提交 ahead 未推送）。
+- **历史记录**：`/sdcard/Download/DSH-Go/HANDOFF.md` 是 v2.8.1 时期的历史交接稿（含快手动图调研等细节），与本文不是同一份，别搞混。
 - **状态**：七轮审计覆盖全部 28 个源文件（29 减去已删的 DouyinApi）。第 6 轮「性能/内存/线程」11 条确凿问题、第 6 轮安全审计的更新链签名漏洞均已修复并重建产物。**代码侧已到头，仍未跑过真机**，等用户装一遍验证。
 
 ## 环境（Android 手机上的 proot Ubuntu 24.04）
