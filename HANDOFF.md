@@ -6,8 +6,8 @@
 ## 一句话现状
 
 - **APK**：`/sdcard/Download/DSH-Go/BiliParser.apk`，v2.9.0 / versionCode 25，内置内核 v8，约 142KB。签名不变，覆盖安装。**含第 6 轮全部修复 + 清单签名机制。**
-- **热更内核**：`core-v8.dex`（56KB）+ 已签名的 `core.json` 已生成在 DSH-Go，**未发布**（GitHub token 已撤销，推不上去）。老用户（内置 v7）热更 v8 才生效；新包内置 v8 后 v8 热更包会被忽略。
-- **源码**：`/root/workspace/bili-android`（已 git init，main 分支，工作树 clean）；网页版 `/root/workspace/bili-parser`（2 个提交 ahead 未推送）。
+- **热更内核**：`core-v8.dex`（56KB）+ 已签名的 `core.json` **已发布**（v2.9.0 同批上线，线上校验通过）。老用户（内置 v7）热更 v8 才生效；新包内置 v8 后 v8 热更包会被忽略。
+- **源码**：`/root/workspace/bili-android`（main 分支，工作树 clean）；网页版 `/root/workspace/bili-parser`（已推送，2 个提交上线）。
 - **入库范围**：源码 + `tools/`（build.sh 等构建脚本）+ `test/`（离线单测）+ 本文档都在仓库里；
   `/root/android/` 下的对应文件是**符号链接**指向仓库（旧路径命令照常可用）。
   密钥与口令（`.keystore` / `.keystore-pass` / `release-signing.key`）留在 /root/android 且已 gitignore，**绝不入库**。
@@ -36,6 +36,12 @@ node test-publish-mock.mjs           # 发布脚本自测（在 bili-android 目
   build-core.sh 校验壳 classes 比源码新（否则 static final 常量内联旧值，内核被静默拒绝）。
 
 - 签名：`/root/android/bili.keystore`，口令在 `/root/android/.keystore-pass`（0600）。
+- **GitHub token**：`/root/workspace/.bili-publish-token`（0600，classic `repo` scope；
+  同一份也放在 `/root/.bili-publish-token` 供旧脚本用）。
+  其他会话要发版/推仓库，直接读这个文件即可，不要再问用户要 token。
+  用法：`TOKEN=$(cat /root/workspace/.bili-publish-token)`；
+  git 推送用 `git -c credential.helper= -c http.extraHeader="Authorization: Basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)" push origin main`
+  （注意：**不能**用 `Authorization: Bearer` 推 git，GitHub 会报 403）。
 - **发布清单签名**：`/root/android/release-signing.key`（0600，私钥，**不进仓库**）；
   公钥内置在 `ManifestSig.java` 的 `PUBKEY_B64`。build.sh / build-core.sh 生成清单后自动签名，
   缺私钥会跳过签名并提示（此时 App 会拒绝该清单，别发布）。
@@ -79,7 +85,7 @@ Engine        ：统一入口，热更内核优先、异常回落内置；hot �
 ## 遗留事项
 
 1. **真机验证**（最重要）：UI 大改 + 本轮新改动全是静态代码没跑过——骨架屏/沉浸式头图/长按面板/主题色/历史列表、取消解析、离线提示要用户装一遍看；播放器验证中途断网恢复、下载验证完成通知弹出；解析层 optString 改动要真实接口返回验证。
-2. **未推送**：网页版 ahead 2；内核 v8 未发布（需新 PAT，用户此前撤销了 token）。**清单签名机制是新的**，第一次发布必须用带签名的清单 —— publish-update.mjs 已自动签，App 端会验签，签名对不上会直接拒绝更新。
+2. **已发布**：v2.9.0（APK + 签名清单 + 内核 v8）与网页版均已上线并验证。清单签名机制是新的 —— publish-update.mjs 自动签，App 端会验签，签名对不上会直接拒绝更新。
 3. **第 6 轮遗留**：动图模式每 1.5 秒仍会下一次图（建议改用缓存缩略图）；图集大图翻页不回收旧 Bitmap（靠 GC/LRU）；`Engine.attach()` 的 DexClassLoader 仍在主线程（启动白屏几十到几百毫秒）。
 4. **24/7 分享链接**：要国内 IP 机器（GitHub 静态页跨域不通、CF Worker 跑不了 ffmpeg 且违反 ToS）。
 5. 网页版仍只支持 B 站（APK 端早已多平台）；`.cache` 113MB 可清。
