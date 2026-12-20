@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="app.biliparse"
-    android:versionCode="29"
-    android:versionName="3.2.0">
+    android:versionCode="30"
+    android:versionName="3.3.0">
 
     <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34" />
     <uses-permission android:name="android.permission.INTERNET" />
@@ -38,6 +38,13 @@
             android:name=".RecordsActivity"
             android:exported="false"
             android:configChanges="orientation|screenSize|keyboardHidden" />
+
+        <!-- 统一预览页：图片和视频混排，左右滑动看完 -->
+        <activity
+            android:name=".MediaPreviewActivity"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize"
+            android:theme="@style/AppTheme" />
 
         <activity
             android:name=".PlayerActivity"

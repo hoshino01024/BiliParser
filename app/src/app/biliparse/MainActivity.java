@@ -1323,18 +1323,18 @@ public class MainActivity extends Activity {
         via.append("长按封面更多操作");
         viaText.setText(via.toString());
 
-        galleryBtn.setVisibility(mixed ? View.VISIBLE : View.GONE);
+        // 图集和混合媒体都进统一预览页（左右滑动看完所有内容），所以不需要单独的「查看图集」按钮
+        galleryBtn.setVisibility(View.GONE);
 
         if (pureGallery) {
-            playBtn.setText("查看图集");
+            playBtn.setText("预览 " + r.images.size() + " 张图");
             downloadBtn.setText("保存 " + r.images.size() + " 张图");
         } else if (mixed) {
-            playBtn.setText("播放视频");
-            galleryBtn.setText("查看图集");
+            playBtn.setText("预览全部");
             downloadBtn.setText("保存全部");
         } else {
             playBtn.setText("播放");
-            downloadBtn.setText(r.isDash() ? "下载" : "下载");
+            downloadBtn.setText("下载");
         }
 
         showSkeleton(false);
@@ -1693,9 +1693,10 @@ public class MainActivity extends Activity {
 
     private void startPlay() {
         if (busy || current == null) return;
-        // 图文：进图集界面（网格 + 骨架屏 + 大图查看）
-        if ("images".equals(current.kind) && current.images != null && !current.images.isEmpty()) {
-            openGallery();
+        // 有图有视频（混合媒体）或纯图集 → 进统一预览页：左右滑动看完所有内容。
+        // 以前是二选一（看图集 就播不了视频），现在图片和视频在同一个列表里。
+        if (current.mixed || ("images".equals(current.kind) && current.images != null && !current.images.isEmpty())) {
+            openPreview();
             return;
         }
         if (!current.isDash()) {
@@ -1742,6 +1743,53 @@ public class MainActivity extends Activity {
         } catch (Exception e) {
             say("打不开图集：" + (e.getMessage() == null ? e.toString() : e.getMessage()));
         }
+    }
+
+    /**
+ * 打开统一预览页：图片和视频在同一个列表里，左右滑动看完。
+ *
+ * 视频直链可能是 DASH（B 站），要现取一次播放地址才能播；
+ * 取不到也不影响预览 —— 视频页会显示封面，占位不空着。
+ */
+    private void openPreview() {
+        if (current == null) return;
+        final Parsed r = current;
+        List<String> imgs = new ArrayList<>();
+        if (r.images != null) {
+            for (String s : r.images) {
+                if (s != null && !s.isEmpty()) imgs.add(s);
+            }
+        }
+        final PreviewMedia.Video video = buildPreviewVideo(r);
+        if (video == null && imgs.isEmpty()) {
+            say("没有可预览的内容");
+            return;
+        }
+        try {
+            // srcUrl：下载时要靠它重新解析拿新直链（抖音/微博/X 的直链几小时就过期）
+            String json = new PreviewMedia(video, imgs, currentTitle, lastLink).toJson().toString();
+            Intent it = new Intent(this, MediaPreviewActivity.class);
+            it.putExtra(MediaPreviewActivity.EXTRA_MEDIA, json);
+            it.putExtra(MediaPreviewActivity.EXTRA_TITLE, currentTitle);
+            startActivity(it);
+        } catch (Exception e) {
+            say("打不开预览：" + (e.getMessage() == null ? e.toString() : e.getMessage()));
+        }
+    }
+
+    /** 组装预览页里的视频项；B 站 DASH 只传 bvid/cid，直链由预览页在播放时现取。 */
+    private PreviewMedia.Video buildPreviewVideo(final Parsed r) {
+        if (r.fileUrl != null && !r.fileUrl.isEmpty()) {
+            // 单文件视频：直链已经在手
+            return new PreviewMedia.Video(r.fileUrl, r.cover, "", currentTitle,
+                    "gif".equals(r.kind), "", 0, 0);
+        }
+        if (r.isDash()) {
+            // B 站 DASH：预览页点「播放」时现取地址（直链几小时就过期，现取现用）
+            return new PreviewMedia.Video("", r.cover, "", currentTitle, false,
+                    r.bvid, r.cid, qn);
+        }
+        return null;
     }
 
     private void playStream(Stream s) {

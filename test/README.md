@@ -82,6 +82,16 @@ java -cp "tcls:json.jar:$AJ" TestDownloadLog
 
 # 平台跳转映射（首页图标墙点一下跳到对应 App）
 javac -encoding UTF-8 Platforms.java TestPlatformJump.java && java TestPlatformJump
+
+# 统一预览页的媒体排布（视频页在最前 + 图片依次；srcUrl 要带）
+javac -encoding UTF-8 -cp "tcls:json.jar:$AJ" -d tcls \
+  /root/workspace/bili-android/app/src/app/biliparse/PreviewMedia.java TestPreviewMedia.java
+java -cp "tcls:json.jar:$AJ" TestPreviewMedia
+
+# 横向分页的翻页判定与阻尼（PagerView 依赖 Android 框架，数学部分抽成了静态方法）
+javac -encoding UTF-8 -cp "tcls:json.jar:$AJ" -d tcls \
+  /root/workspace/bili-android/app/src/app/biliparse/PagerView.java TestPagerMath.java
+java -cp "tcls:json.jar:$AJ" TestPagerMath
 ```
 
 ## 说明

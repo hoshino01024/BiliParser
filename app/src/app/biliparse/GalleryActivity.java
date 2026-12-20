@@ -95,8 +95,10 @@ public class GalleryActivity extends Activity {
     private TextView viewerPos;
     private TextView viewerBusy;
     private TextView viewerMovie;
-    private GalleryZoom view;
+    private ZoomImageView view;
     private int viewerIndex = -1;
+    /** 大图查看器的横向拖动累计（超过阈值就翻页）。 */
+    private float viewerDrag = 0f;
     private boolean chromeVisible = true;
     private boolean saving;
 
@@ -306,10 +308,10 @@ public class GalleryActivity extends Activity {
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
 
-        view = new GalleryZoom(this);
+        view = new ZoomImageView(this);
         view.setLayoutParams(new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        view.listener = new GalleryZoom.Listener() {
+        view.listener = new ZoomImageView.Listener() {
             @Override
             public void onTap() {
                 chromeVisible = !chromeVisible;
@@ -317,8 +319,22 @@ public class GalleryActivity extends Activity {
             }
 
             @Override
-            public void onSwipe(int dir) {
-                loadViewer(viewerIndex + dir);
+            public void onDrag(float dx) {
+                // 图集页的大图查看器是单页模式：横向拖动直接翻到相邻那张
+                viewerDrag += dx;
+                if (Math.abs(viewerDrag) > ui.dp(56)) {
+                    int dir = viewerDrag < 0 ? 1 : -1;
+                    viewerDrag = 0;
+                    loadViewer(viewerIndex + dir);
+                }
+            }
+
+            @Override
+            public void onRelease(float vx) {
+                if (Math.abs(vx) > 400) {
+                    loadViewer(viewerIndex + (vx < 0 ? 1 : -1));
+                }
+                viewerDrag = 0;
             }
         };
         root.addView(view);
@@ -548,7 +564,7 @@ public class GalleryActivity extends Activity {
         cancelGridTask(url);
         viewerPool.execute(() -> {
             if (gen != viewerGen) return;   // 已经翻页 → 不解码
-            final Bitmap full = decodeImage(url, target);
+            final Bitmap full = ImgLoader.decode(url, target);
             main.post(() -> {
                 if (isFinishing() || isDestroyed()) return;
                 if (gen != viewerGen || viewerIndex != i || viewer.getVisibility() != View.VISIBLE) return;
@@ -556,7 +572,7 @@ public class GalleryActivity extends Activity {
                     view.setImageBitmap(full);
                     viewerBusy.setVisibility(View.GONE);
                     // 网格那个任务被取消了，这里顺带给它补一张缩略图
-                    Bitmap th = thumbOf(full);
+                    Bitmap th = ImgLoader.thumbOf(full, cellPx);
                     if (th != null) {
                         cache.put(url, th);
                         applyThumb(url, th);
@@ -727,13 +743,10 @@ public class GalleryActivity extends Activity {
 
     // ---------------- 图片加载 ----------------
 
-    /** 缩略图目标宽度的下限 / 上限（像素）。 */
+    /** 缩略图目标宽度的下限 / 上限（像素）。
+     *  注意：网格这一格要按格子实际大小取图（thumbTarget()），别被 ImgLoader 的下限抬高。 */
     private static final int THUMB_MIN_W = 240;
     private static final int THUMB_MAX_W = 1440;
-    /** 单张图片超过这个体积就只走 CDN 缩略图，不再拉原图。 */
-    private static final long MAX_ORIGINAL_BYTES = 8L * 1024 * 1024;
-    /** BufferedInputStream 的标记上限：够回退重读图片头即可。 */
-    private static final int MARK_LIMIT = 4 * 1024 * 1024;
 
     /** 网格缩略图用的线程池：4 线程 + 16 队列，满了丢最老。 */
     private ThreadPoolExecutor newGridPool() {
@@ -816,7 +829,7 @@ public class GalleryActivity extends Activity {
                 });
                 return;
             }
-            final Bitmap bm = decodeImage(task.url, task.targetPx);
+            final Bitmap bm = ImgLoader.decode(task.url, task.targetPx, THUMB_MIN_W);
             main.post(() -> {
                 if (isFinishing() || isDestroyed()) return;
                 running.remove(task.url, task);
@@ -920,104 +933,6 @@ public class GalleryActivity extends Activity {
             if (!url.equals(c.url)) continue;
             if (bm != null) c.show(bm);
             else c.fail();
-        }
-    }
-
-    /** 从大图缩出网格用的缩略图。 */
-    private Bitmap thumbOf(Bitmap full) {
-        try {
-            int t = Math.max(120, cellPx);
-            int w = full.getWidth(), h = full.getHeight();
-            float k = (float) t / Math.max(w, h);
-            int nw = Math.max(1, Math.round(w * k));
-            int nh = Math.max(1, Math.round(h * k));
-            return Bitmap.createScaledBitmap(full, nw, nh, true);
-        } catch (Throwable t) {
-            return null;
-        }
-    }
-
-    /**
-     * 给认得出的 CDN 拼缩略图参数（快手 yximgs / 小红书 xhscdn 等）。
-     * 拼不出来就原样返回，走原来的地址。
-     */
-    private static String thumbUrl(String url, int targetPx) {
-        if (url == null || url.isEmpty()) return url;
-        String u = url.toLowerCase(java.util.Locale.US);
-        boolean cdn = u.contains("yximgs.com") || u.contains("kwimgs.com") || u.contains("kwaidc.com")
-                || u.contains("xhscdn.com") || u.contains("douyinpic.com");
-        if (!cdn) return url;
-        if (u.contains("imageview2")) return url;   // 已经是缩略图地址
-        int w = Math.max(THUMB_MIN_W, Math.min(THUMB_MAX_W, targetPx));
-        return url + (url.contains("?") ? "&" : "?") + "imageView2/2/w/" + w;
-    }
-
-    private HttpURLConnection openImage(String url) throws Exception {
-        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
-        c.setConnectTimeout(12000);
-        c.setReadTimeout(22000);
-        c.setRequestProperty("User-Agent", Net.uaFor(url));
-        String ref = Net.refererFor(url);
-        if (ref != null) c.setRequestProperty("Referer", ref);
-        c.setInstanceFollowRedirects(true);
-        return c;
-    }
-
-    /**
-     * 下载并解码一张图。
-     *
-     * - 采样：最长边收敛到 targetPx（原来 while 条件算错，竖图会原尺寸解码成几十 MB）。
-     * - 内存：不再把整张原图搬进堆，用 BufferedInputStream mark/reset 读两遍
-     *   （第一遍只读文件头算 inSampleSize，第二遍按采样解码），峰值只剩解码出来的位图。
-     * - 体积：先看 content-length，太大就退回更小的缩略图地址。
-     */
-    private Bitmap decodeImage(String rawUrl, int targetPx) {
-        HttpURLConnection c = null;
-        String url = thumbUrl(rawUrl, targetPx);
-        try {
-            c = openImage(url);
-            int code = c.getResponseCode();
-            if (code != 200 && code != 206) return null;
-            long len = c.getContentLengthLong();
-            if (len > MAX_ORIGINAL_BYTES) {
-                // 还是太大 → 再退一步，要更小的缩略图
-                String small = thumbUrl(rawUrl, Math.max(THUMB_MIN_W, targetPx / 2));
-                if (!small.equals(url)) {
-                    c.disconnect();
-                    url = small;
-                    c = openImage(url);
-                    code = c.getResponseCode();
-                    if (code != 200 && code != 206) return null;
-                }
-            }
-
-            java.io.BufferedInputStream in =
-                    new java.io.BufferedInputStream(c.getInputStream(), 128 * 1024);
-            in.mark(MARK_LIMIT);
-            BitmapFactory.Options o = new BitmapFactory.Options();
-            o.inJustDecodeBounds = true;
-            BitmapFactory.decodeStream(in, null, o);
-            if (o.outWidth <= 0 || o.outHeight <= 0) return null;
-            int longest = Math.max(o.outWidth, o.outHeight);
-            int sample = 1;
-            // 最长边 / sample 收敛到 targetPx（原来写成 longest/(sample*2) >= target，
-            // 最长边很大时只算得出 sample=1，3000px 的原图会原尺寸解码成 36MB）
-            while (longest / sample > targetPx && sample < 64) sample *= 2;
-            o.inJustDecodeBounds = false;
-            o.inSampleSize = sample;
-            try {
-                in.reset();
-            } catch (java.io.IOException e) {
-                // 标记失效（解码器读过头了）→ 重开一次连接直接解码
-                try { c.disconnect(); } catch (Throwable ignored) { }
-                c = openImage(url);
-                return BitmapFactory.decodeStream(c.getInputStream(), null, o);
-            }
-            return BitmapFactory.decodeStream(in, null, o);
-        } catch (Throwable t) {
-            return null;
-        } finally {
-            if (c != null) c.disconnect();
         }
     }
 
@@ -1154,241 +1069,4 @@ public class GalleryActivity extends Activity {
      * 大图：双击放大 / 双指缩放 / 放大后拖动 / 未放大时左右滑翻页。
      * 自己算矩阵，避免系统 ImageView 的 scaleType 互相打架。
      */
-    static class GalleryZoom extends ImageView {
-
-        interface Listener {
-            void onTap();
-
-            void onSwipe(int dir);
-        }
-
-        private final Matrix matrix = new Matrix();
-        private final ScaleGestureDetector scaler;
-        private final Handler handler = new Handler(Looper.getMainLooper());
-
-        Listener listener;
-
-        private float baseScale = 1f;
-        private float zoom = 1f;
-        private float tx = 0f;
-        private float ty = 0f;
-
-        private float downX, downY, lastX, lastY, totalDx, totalDy;
-        private boolean dragging;
-        private boolean scaling;
-        private boolean moved;
-        private long lastTapAt;
-        private float lastTapX, lastTapY;
-        private final Runnable singleTap = () -> {
-            if (listener != null) listener.onTap();
-        };
-
-        GalleryZoom(Context c) {
-            super(c);
-            setScaleType(ScaleType.MATRIX);
-            scaler = new ScaleGestureDetector(c, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
-                @Override
-                public boolean onScale(ScaleGestureDetector d) {
-                    scaling = true;
-                    float f = d.getScaleFactor();
-                    applyZoomAbout(zoom * f, d.getFocusX(), d.getFocusY(), false);
-                    return true;
-                }
-            });
-        }
-
-        void resetZoom() {
-            zoom = 1f;
-            tx = 0f;
-            ty = 0f;
-            handler.removeCallbacks(singleTap);
-            applyMatrix();
-        }
-
-        /** 清理所有 pending 回调，避免 Runnable 经 listener 持有 Activity。 */
-        public void release() {
-            handler.removeCallbacks(singleTap);
-        }
-
-        private float[] baseParams() {
-            Drawable d = getDrawable();
-            if (d == null || getWidth() == 0 || getHeight() == 0) return null;
-            float iw = d.getIntrinsicWidth();
-            float ih = d.getIntrinsicHeight();
-            if (iw <= 0 || ih <= 0) return null;
-            return new float[]{iw, ih};
-        }
-
-        private void recomputeBase() {
-            float[] p = baseParams();
-            if (p == null) {
-                baseScale = 1f;
-                return;
-            }
-            baseScale = Math.min(getWidth() / p[0], getHeight() / p[1]);
-        }
-
-        @Override
-        protected void onSizeChanged(int w, int h, int ow, int oh) {
-            super.onSizeChanged(w, h, ow, oh);
-            recomputeBase();
-            applyMatrix();
-        }
-
-        @Override
-        public void setImageBitmap(Bitmap bm) {
-            super.setImageBitmap(bm);
-            resetZoom();
-            recomputeBase();
-            applyMatrix();
-        }
-
-        @Override
-        public void setImageDrawable(Drawable d) {
-            super.setImageDrawable(d);
-        }
-
-        private void applyMatrix() {
-            Drawable d = getDrawable();
-            if (d == null || getWidth() == 0 || getHeight() == 0) {
-                return;
-            }
-            float iw = d.getIntrinsicWidth();
-            float ih = d.getIntrinsicHeight();
-            if (iw <= 0 || ih <= 0) {
-                matrix.reset();
-                setImageMatrix(matrix);
-                return;
-            }
-            float s = baseScale * zoom;
-            matrix.reset();
-            matrix.setScale(s, s);
-            // 关键：先按缩放后的尺寸把图摆到正中，再叠上手势位移（之前只绕视图中心缩放，
-            // 结果 square / 宽图都贴在左上角，横向屏尤其明显）
-            matrix.postTranslate((getWidth() - iw * s) / 2f + tx, (getHeight() - ih * s) / 2f + ty);
-            setImageMatrix(matrix);
-        }
-
-        private void clampT() {
-            float[] cur = scaledSize();
-            if (cur == null) {
-                tx = 0f;
-                ty = 0f;
-                return;
-            }
-            float maxX = Math.max(0, (cur[0] - getWidth()) / 2f);
-            float maxY = Math.max(0, (cur[1] - getHeight()) / 2f);
-            if (tx > maxX) tx = maxX;
-            if (tx < -maxX) tx = -maxX;
-            if (ty > maxY) ty = maxY;
-            if (ty < -maxY) ty = -maxY;
-        }
-
-        /** 当前缩放后画面的实际宽高（像素）。 */
-        private float[] scaledSize() {
-            Drawable d = getDrawable();
-            if (d == null) return null;
-            float iw = d.getIntrinsicWidth();
-            float ih = d.getIntrinsicHeight();
-            if (iw <= 0 || ih <= 0) return null;
-            float s = baseScale * zoom;
-            return new float[]{iw * s, ih * s};
-        }
-
-        /** 以 (fx,fy) 为中心缩放：保证该点画面不动。 */
-        private void applyZoomAbout(float targetZoom, float fx, float fy, boolean snap) {
-            float tz = Math.max(1f, Math.min(4f, targetZoom));
-            float f = tz / zoom;
-            if (Math.abs(f - 1f) < 0.0001f) return;
-            float cx = getWidth() / 2f;
-            float cy = getHeight() / 2f;
-            tx = f * tx + (1f - f) * (fx - cx);
-            ty = f * ty + (1f - f) * (fy - cy);
-            zoom = tz;
-            clampT();
-            applyMatrix();
-        }
-
-        private void toggleDoubleTap(float x, float y) {
-            if (zoom > 1.05f) {
-                zoom = 1f;
-                tx = 0f;
-                ty = 0f;
-                applyMatrix();
-            } else {
-                applyZoomAbout(2.5f, x, y, false);
-            }
-        }
-
-        @Override
-        public boolean onTouchEvent(MotionEvent ev) {
-            scaler.onTouchEvent(ev);
-            switch (ev.getActionMasked()) {
-                case MotionEvent.ACTION_DOWN:
-                    downX = lastX = ev.getX();
-                    downY = lastY = ev.getY();
-                    totalDx = totalDy = 0;
-                    dragging = true;
-                    scaling = false;
-                    moved = false;
-                    return true;
-                case MotionEvent.ACTION_POINTER_DOWN:
-                    scaling = true;
-                    handler.removeCallbacks(singleTap);
-                    return true;
-                case MotionEvent.ACTION_MOVE: {
-                    if (scaler.isInProgress() || scaling) return true;
-                    float x = ev.getX();
-                    float y = ev.getY();
-                    float dx = x - lastX;
-                    float dy = y - lastY;
-                    lastX = x;
-                    lastY = y;
-                    totalDx += dx;
-                    totalDy += dy;
-                    if (Math.abs(totalDx) > uiDp(6) || Math.abs(totalDy) > uiDp(6)) moved = true;
-                    if (zoom > 1.05f) {
-                        tx += dx;
-                        ty += dy;
-                        clampT();
-                        applyMatrix();
-                    }
-                    return true;
-                }
-                case MotionEvent.ACTION_UP: {
-                    dragging = false;
-                    if (scaling) return true;
-                    float dx = totalDx;
-                    float dy = totalDy;
-                    if (zoom <= 1.05f && Math.abs(dx) > uiDp(56) && Math.abs(dx) > Math.abs(dy)) {
-                        if (listener != null) listener.onSwipe(dx < 0 ? 1 : -1);
-                        return true;
-                    }
-                    if (!moved) {
-                        long now = System.currentTimeMillis();
-                        float x = ev.getX();
-                        float y = ev.getY();
-                        boolean near = Math.abs(x - lastTapX) < uiDp(40) && Math.abs(y - lastTapY) < uiDp(40);
-                        if (now - lastTapAt < 320 && near) {
-                            handler.removeCallbacks(singleTap);
-                            lastTapAt = 0;
-                            toggleDoubleTap(x, y);
-                        } else {
-                            lastTapAt = now;
-                            lastTapX = x;
-                            lastTapY = y;
-                            handler.removeCallbacks(singleTap);
-                            handler.postDelayed(singleTap, 320);
-                        }
-                    }
-                    return true;
-                }
-            }
-            return true;
-        }
-
-        private float uiDp(float v) {
-            return v * getResources().getDisplayMetrics().density;
-        }
-    }
 }
