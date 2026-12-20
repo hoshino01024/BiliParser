@@ -75,6 +75,11 @@ javac -encoding UTF-8 -cp "tcls:json.jar:$AJ" -d tcls \
   /root/workspace/bili-android/app/src/app/biliparse/DownloadTasks.java TestDownloadTasks.java
 java -cp "tcls:json.jar:$AJ" TestDownloadTasks
 
+# 下载记录（持久化：每个作品存了几个、累计总数、同标题合并计数）
+javac -encoding UTF-8 -cp "tcls:json.jar:$AJ" -d tcls \
+  /root/workspace/bili-android/app/src/app/biliparse/DownloadLog.java TestDownloadLog.java
+java -cp "tcls:json.jar:$AJ" TestDownloadLog
+
 # 平台跳转映射（首页图标墙点一下跳到对应 App）
 javac -encoding UTF-8 Platforms.java TestPlatformJump.java && java TestPlatformJump
 ```

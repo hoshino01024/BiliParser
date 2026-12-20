@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="app.biliparse"
-    android:versionCode="28"
-    android:versionName="3.1.1">
+    android:versionCode="29"
+    android:versionName="3.2.0">
 
     <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34" />
     <uses-permission android:name="android.permission.INTERNET" />
@@ -35,6 +35,11 @@
             android:configChanges="orientation|screenSize|keyboardHidden" />
 
         <activity
+            android:name=".RecordsActivity"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|keyboardHidden" />
+
+        <activity
             android:name=".PlayerActivity"
             android:exported="false"
             android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize"
@@ -46,6 +51,10 @@
             android:launchMode="singleTask"
             android:configChanges="orientation|screenSize|keyboardHidden"
             android:windowSoftInputMode="adjustResize">
+            <!-- 桌面长按图标的快捷方式（解析各平台 / 看记录） -->
+            <meta-data
+                android:name="android.app.shortcuts"
+                android:resource="@xml/shortcuts" />
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -71,8 +80,12 @@
                 <data android:mimeType="*/*" />
             </intent-filter>
             <!-- 「处理文本」入口：浏览器/聊天软件里长按选中一段文字后，
-                 弹出的浮动菜单里出现「视频解析」，点了直接解析这段文字里的链接。 -->
-            <intent-filter>
+                 弹出的浮动菜单里出现「视频解析」，点了直接解析这段文字里的链接。
+                 priority 调高是为了让它在浮动菜单里排得更靠前。
+                 注意：Android 12+ 的浮动菜单会限制第三方动作数量，
+                 真正稳定的入口是桌面图标长按的快捷方式（res/xml/shortcuts.xml）
+                 和系统分享菜单（ACTION_SEND）。 -->
+            <intent-filter android:priority="999">
                 <action android:name="android.intent.action.PROCESS_TEXT" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="text/plain" />

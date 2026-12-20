@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 桌面长按图标的快捷方式标签 -->
+    <string name="sc_bili_short">解析B站</string>
+    <string name="sc_bili_long">解析 B 站链接</string>
+    <string name="sc_douyin_short">解析抖音</string>
+    <string name="sc_douyin_long">解析抖音链接</string>
+    <string name="sc_xhs_short">解析小红书</string>
+    <string name="sc_xhs_long">解析小红书链接</string>
+    <string name="sc_x_short">解析X</string>
+    <string name="sc_x_long">解析 X / 推特链接</string>
+    <string name="sc_records_short">下载记录</string>
+    <string name="sc_records_long">查看下载 / 解析记录</string>
+</resources>

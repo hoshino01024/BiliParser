@@ -48,6 +48,9 @@ import java.util.concurrent.Executors;
 
 public class MainActivity extends Activity {
 
+    /** 记录页点某条解析记录时带的链接：直接开始解析。 */
+    public static final String EXTRA_PARSE_LINK = "parse_link";
+
     /** 封面解码要跑网络，别和解析/取流抢同一个队列 —— 否则用户点「播放」会被上一条封面堵住。 */
     private final ExecutorService netPool = Executors.newFixedThreadPool(3);
     /**
@@ -111,24 +114,59 @@ public class MainActivity extends Activity {
     /** 解析代次：取消或重开后自增，晚到的旧结果直接丢弃。 */
     private int parseGen;
 
-    /** 后台下载时，软件内进度轮询（读 DownloadService 的任务表）。 */
+    /**
+     * 后台下载时，软件内进度轮询（读 DownloadService 的任务表）。
+     *
+     * 关键：startForegroundService 是异步的 —— onStartCommand 要等下一个消息循环才跑，
+     * 而这里 post 的时机是「立刻」。第一次轮询时任务表大概率还是空的，
+     * 如果此时就判定「没在跑」并停止轮询，进度条会闪一下就消失（用户反馈的问题）。
+     *
+     * 所以轮询**不能因为暂时看不到任务就退出**：
+     * - 宽限期内 → 继续等（每 250ms）
+     * - 宽限期过了还没看到任务 → 改成慢速轮询（每 1s）继续等，而不是彻底停掉
+     * - 曾经看到过任务、现在又没了 → 真的下完了
+     */
     private final Runnable pollDownload = new Runnable() {
         @Override public void run() {
             if (DownloadService.isRunning()) {
+                sawTask = true;
                 showProgress(DownloadService.aggregatedPct(),
                         DownloadService.aggregatedStage(),
                         DownloadService.aggregatedDetail());
                 main.postDelayed(this, 250);
+            } else if (sawTask) {
+                // 真的下完了：把完成信息留在界面上，不要立刻清空
+                finishDownloadUi();
+            } else if (DownloadService.roundHasResult()) {
+                // 任务在第一次轮询之前就结束了（秒失败，比如「没有可下载的内容」）：
+                // 轮询一次都没赶上看到它在跑，但结果已经记下来了 → 直接显示结果
+                sawTask = true;
+                finishDownloadUi();
+            } else if (bootWaitMs > 0) {
+                // 还在等 Service 起来：继续等，但别一直等下去
+                bootWaitMs -= 250;
+                showProgress(0, "正在启动下载…", "");
+                main.postDelayed(this, 250);
             } else {
-                hideProgress();
+                // 宽限期过了还没见到任务：不能就此停掉（那会让本次下载全程没有软件内进度）。
+                // 降速继续轮询，等 Service 真正起来。
+                showProgress(0, "正在启动下载…", "");
+                main.postDelayed(this, 1000);
             }
         }
     };
+    /** 本轮是否见到过正在跑的任务（用来区分「还没启动」和「已经下完」）。 */
+    private boolean sawTask = false;
+    /** 等待 Service 启动的宽限时长（毫秒）。 */
+    private int bootWaitMs = 0;
     private String currentPic = "";
     private Parsed current;
     private LinearLayout progressPanel;
     /** 进度面板的外层容器：独立于结果区，点「清空」也不会把下载进度藏掉。 */
     private LinearLayout progressHolder;
+    /** 下载记录区：显示累计数量和最近下载。 */
+    private TextView downloadLogTitle;
+    private LinearLayout downloadLogBox;
     private TextView progressStage;
     private TextView progressPct;
     private TextView progressDetail;
@@ -140,6 +178,8 @@ public class MainActivity extends Activity {
     private List<Quality> qualities = new ArrayList<>();
     private boolean busy = false;
     private View updateDot;
+    /** 首页的「检查更新」按钮（有新版时文案变红）。 */
+    private Button updateBtnField;
     private boolean updateDialogShown;
 
     @Override
@@ -151,7 +191,48 @@ public class MainActivity extends Activity {
         buildUi();
         qn = Prefs.get(this).qn();
         handleIntent(getIntent());
+        // 有下载记录就把记录区亮出来（App 重开后也能看到「存过几个」）
+        showDownloadLogIfAny();
         checkUpdateOnLaunch();
+    }
+
+    /** 有下载记录时显示进度面板（只显示记录区，不显示进度条）。 */
+    private void showDownloadLogIfAny() {
+        try {
+            Prefs prefs = new Prefs(this);
+            if (DownloadLog.totalCount(prefs.downloadsJson()) <= 0) return;
+            progressHolder.setVisibility(View.VISIBLE);
+            progressPanel.setVisibility(View.VISIBLE);
+            progressStrip.setProgress(0);
+            progressStage.setText("下载记录");
+            progressPct.setText("");
+            progressDetail.setVisibility(View.GONE);
+            refreshDownloadLog();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /**
+ * 处理桌面快捷方式的 intent：
+ * - biliparse://records → 打开记录页
+ * - biliparse://parse?platform=douyin → 打开对应平台的页面去复制链接
+ */
+    private void handleShortcut(Uri data) {
+        String host = data.getHost() == null ? "" : data.getHost();
+        if ("records".equals(host)) {
+            try {
+                startActivity(new android.content.Intent(this, RecordsActivity.class));
+            } catch (Throwable ignored) {
+            }
+            return;
+        }
+        if ("parse".equals(host)) {
+            String platform = data.getQueryParameter("platform");
+            if (platform == null || platform.isEmpty()) {
+                platform = Platforms.BILI;
+            }
+            jumpToPlatform(platform, Platforms.label(platform));
+        }
     }
 
     /**
@@ -203,7 +284,21 @@ public class MainActivity extends Activity {
             readClipboard();
             return;
         }
+        // 记录页点「重新解析」：直接开始解析这个链接
+        String pre = intent.getStringExtra(EXTRA_PARSE_LINK);
+        if (pre != null && !pre.trim().isEmpty()) {
+            intent.removeExtra(EXTRA_PARSE_LINK);
+            input.setText(pre);
+            startParse(pre);
+            return;
+        }
         String action = intent.getAction();
+        // 桌面长按图标的快捷方式：biliparse://parse?platform=douyin / biliparse://records
+        if (Intent.ACTION_VIEW.equals(action) && intent.getData() != null
+                && "biliparse".equals(intent.getData().getScheme())) {
+            handleShortcut(intent.getData());
+            return;
+        }
         if (Intent.ACTION_VIEW.equals(action)) {
             Uri data = intent.getData();
             if (data != null) {
@@ -270,6 +365,19 @@ public class MainActivity extends Activity {
             }
         }
         refreshUpdateDot();
+        // Activity 被系统回收重建后，onDestroy 清掉了轮询回调；
+        // 这时若还有下载在跑，要重新开始轮询，否则进度停在原地不动。
+        resumeDownloadPolling();
+    }
+
+    /** 如果后台还有下载任务，恢复软件内进度轮询。 */
+    private void resumeDownloadPolling() {
+        if (downloadPolling) return;
+        if (!DownloadService.isRunning()) return;
+        sawTask = true;
+        bootWaitMs = 0;
+        downloadPolling = true;
+        main.post(pollDownload);
     }
 
     /** 从其他 App 点链接跳进来时，singleTask 复用本 Activity 走这里。 */
@@ -284,6 +392,10 @@ public class MainActivity extends Activity {
     protected void onDestroy() {
         // 清掉所有已排队的 main.post 回调：它们捕获了 Activity，销毁后执行会触发窗口泄漏 / BadTokenException
         main.removeCallbacksAndMessages(null);
+        // 轮询也被一起清掉了，重建后要能重新开始（onResume 会检查并恢复）
+        downloadPolling = false;
+        sawTask = false;
+        bootWaitMs = 0;
         for (android.animation.ObjectAnimator a : skAnims) a.cancel();
         skAnims.clear();
         pool.shutdownNow();
@@ -321,20 +433,13 @@ public class MainActivity extends Activity {
         root.setPadding(ui.dp(18), ui.dp(22), ui.dp(18), ui.dp(36));
         scroll.addView(root, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        // 顶栏：更新（左） + 设置（右）
+        // 顶栏：记录（左） + 设置（右）
+        // 「检查更新」不再挤在顶栏里 —— 单独做成首页卡片里的一个按钮，
+        // 顶栏位置留给「记录」（下载记录 + 解析记录）。
         LinearLayout bar = ui.topBar("视频解析");
-        FrameLayout updateWrap = new FrameLayout(this);
-        updateWrap.addView(ui.iconButton(R.drawable.ic_update, "检查更新", this::openUpdate),
-                new FrameLayout.LayoutParams(ui.dp(48), ui.dp(48)));
-        updateDot = new View(this);
-        updateDot.setBackground(ui.round(ui.danger, 4));
-        FrameLayout.LayoutParams udlp = new FrameLayout.LayoutParams(
-                ui.dp(9), ui.dp(9), Gravity.TOP | Gravity.END);
-        udlp.topMargin = ui.dp(9);
-        udlp.rightMargin = ui.dp(9);
-        updateDot.setVisibility(View.GONE);
-        updateWrap.addView(updateDot, udlp);
-        bar.addView(updateWrap, new LinearLayout.LayoutParams(ui.dp(48), ui.dp(48)));
+        bar.addView(ui.iconButton(R.drawable.ic_records, "记录（下载 / 解析）",
+                        () -> startActivity(new android.content.Intent(this, RecordsActivity.class))),
+                new LinearLayout.LayoutParams(ui.dp(48), ui.dp(48)));
         bar.addView(ui.iconButton(R.drawable.ic_settings, "设置",
                 () -> startActivity(new android.content.Intent(this, SettingsActivity.class))));
         root.addView(bar);
@@ -594,11 +699,26 @@ public class MainActivity extends Activity {
         progressHolder.addView(progressPanel,
                 new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
+        // 下载记录：独立于进度条的一层。
+        // 必须和进度条分开 —— hideProgress() 会把进度条藏掉，
+        // 如果记录区跟着藏，用户解析下一条就没法看「之前存过几个」了。
+        progressHolder.addView(ui.divider());
+        downloadLogTitle = ui.text("下载记录", 13, ui.ink, true);
+        progressHolder.addView(downloadLogTitle);
+        downloadLogBox = new LinearLayout(this);
+        downloadLogBox.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams dlbLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        dlbLp.topMargin = ui.dp(6);
+        progressHolder.addView(downloadLogBox, dlbLp);
+
         playBtn.setOnClickListener(v -> startPlay());
         galleryBtn.setOnClickListener(v -> openGallery());
         downloadBtn.setOnClickListener(v -> startDownload());
 
         setContentView(scroll);
+        // 界面建好后同步一次「有新版」状态（红点 + 按钮文案）
+        refreshUpdateDot();
     }
 
     /** 首页空状态：支持平台图标墙 + 最近解析列表。有结果时隐藏，清空后恢复。 */
@@ -659,6 +779,72 @@ public class MainActivity extends Activity {
                 box.addView(historyRow(it));
             }
         }
+
+        // 记录入口：下载记录 + 解析记录都在里面
+        box.addView(ui.divider());
+        TextView rTitle = ui.sectionTitle("记录");
+        LinearLayout.LayoutParams rtlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rtlp.topMargin = ui.dp(12);
+        box.addView(rTitle, rtlp);
+
+        LinearLayout recordRow = new LinearLayout(this);
+        recordRow.setOrientation(LinearLayout.HORIZONTAL);
+        recordRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams rrlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rrlp.topMargin = ui.dp(6);
+        box.addView(recordRow, rrlp);
+
+        // 下载记录入口：带数量角标
+        int dlCount = DownloadLog.totalCount(new Prefs(this).downloadsJson());
+        Button dlBtn = new Button(this);
+        dlBtn.setText(dlCount > 0 ? "下载记录 · " + dlCount : "下载记录");
+        ui.styleOutlined(dlBtn);
+        dlBtn.setOnClickListener(v ->
+                startActivity(new android.content.Intent(this, RecordsActivity.class)));
+        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(0, ui.dp(42), 1f);
+        dlp.rightMargin = ui.dp(8);
+        recordRow.addView(dlBtn, dlp);
+
+        Button parseBtn2 = new Button(this);
+        parseBtn2.setText("解析记录");
+        ui.styleOutlined(parseBtn2);
+        parseBtn2.setOnClickListener(v ->
+                startActivity(new android.content.Intent(this, RecordsActivity.class)));
+        recordRow.addView(parseBtn2, new LinearLayout.LayoutParams(0, ui.dp(42), 1f));
+
+        // 「检查更新」独立按钮：顶栏放不下了，单独一个出来更显眼
+        FrameLayout updateWrap = new FrameLayout(this);
+        Button updateBtn = new Button(this);
+        updateBtn.setText("检查更新");
+        ui.styleGhost(updateBtn);
+        updateBtn.setOnClickListener(v -> openUpdate());
+        updateWrap.addView(updateBtn, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ui.dp(42)));
+        // 有新版时按钮上挂红点（红点跟着「检查更新」，不跟着别的图标）
+        updateDot = new View(this);
+        updateDot.setBackground(ui.round(ui.danger, 4));
+        FrameLayout.LayoutParams udlp = new FrameLayout.LayoutParams(
+                ui.dp(9), ui.dp(9), Gravity.END | Gravity.TOP);
+        udlp.topMargin = ui.dp(4);
+        udlp.rightMargin = ui.dp(6);
+        updateDot.setVisibility(View.GONE);
+        updateWrap.addView(updateDot, udlp);
+        LinearLayout.LayoutParams uplp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ui.dp(42));
+        uplp.topMargin = ui.dp(10);
+        box.addView(updateWrap, uplp);
+        updateBtnField = updateBtn;
+
+        TextView verText = ui.text("当前版本 v" + Updater.installedName(this),
+                11f, ui.faint, false);
+        verText.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams vlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        vlp.topMargin = ui.dp(4);
+        box.addView(verText, vlp);
+
         return box;
     }
 
@@ -673,6 +859,8 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         hlp.topMargin = ui.dp(14);
         parent.addView(homeBox, idx, hlp);
+        // 重建后红点/按钮文案要重新同步（新的 updateDot / updateBtnField 是新的对象）
+        refreshUpdateDot();
     }
 
     /** 一条历史记录：标题 + 平台 + 相对时间；点按重解析，长按删除。 */
@@ -845,11 +1033,100 @@ public class MainActivity extends Activity {
         progressDetail.setVisibility(hasDetail ? View.VISIBLE : View.GONE);
         progressStrip.setProgress(pct);
     }
-
     private void hideProgress() {
-        progressHolder.setVisibility(View.GONE);
+        // 只藏进度条那部分；下载记录区是常驻的（hideProgress 会 startParse 等处调用，
+        // 记录跟着藏就等于「解析下一条 → 之前的下载记录不见了」）。
         progressPanel.setVisibility(View.GONE);
         progressStrip.reset();
+        syncDownloadLogVisible();
+    }
+
+    /** 下载记录区没有任何内容时，整块藏起来（免得空占地方）。 */
+    private void syncDownloadLogVisible() {
+        if (downloadLogBox == null || downloadLogTitle == null) return;
+        // 判断依据：记录列表里有没有真正的记录行
+        //（「还没有下载记录」这行是空状态提示，不算有内容）
+        boolean any = false;
+        for (int i = 0; i < downloadLogBox.getChildCount(); i++) {
+            View c = downloadLogBox.getChildAt(i);
+            if (!(c instanceof TextView)) continue;
+            CharSequence cs = ((TextView) c).getText();
+            if (cs != null && cs.length() > 0 && !"还没有下载记录".equals(cs.toString())) {
+                any = true;
+                break;
+            }
+        }
+        downloadLogTitle.setVisibility(any ? View.VISIBLE : View.GONE);
+        downloadLogBox.setVisibility(any ? View.VISIBLE : View.GONE);
+        boolean holderHasContent = progressPanel.getVisibility() == View.VISIBLE || any;
+        progressHolder.setVisibility(holderHasContent ? View.VISIBLE : View.GONE);
+    }
+
+    /**
+     * 下载全部完成后的界面状态。
+     *
+     * 关键：不要把进度面板藏掉 —— 用户要能一直看到「已保存 N 个」。
+     * 进度条画满，文案改成完成态，下面列出下载记录。
+     */
+    private void finishDownloadUi() {
+        downloadPolling = false;
+        sawTask = false;
+        bootWaitMs = 0;
+        int saved = DownloadService.totalSaved();
+        String err = DownloadService.roundError();
+        if (saved <= 0 && err.isEmpty()) {
+            hideProgress();
+            return;
+        }
+        progressHolder.setVisibility(View.VISIBLE);
+        progressPanel.setVisibility(View.VISIBLE);
+        progressStrip.setProgress(saved > 0 ? 100 : 0);
+        if (saved > 0) {
+            progressStage.setText("下载完成 · 已保存 " + saved + " 个");
+            progressPct.setText("100%");
+            progressDetail.setText("保存在「" + Downloader.destLabel(this) + "」");
+            progressDetail.setVisibility(View.VISIBLE);
+            say("下载完成，共保存 " + saved + " 个文件");
+        } else {
+            // 失败要明确说出来，不能显示成「下载完成」——
+            // 之前这里用的是进程级累计数，上一轮成功的数量会让这一轮的失败显示成成功。
+            progressStage.setText("下载失败");
+            progressPct.setText("—");
+            progressDetail.setText(err);
+            progressDetail.setVisibility(View.VISIBLE);
+            say("下载失败：" + err);
+        }
+        refreshDownloadLog();
+    }
+
+    /** 刷新下载记录区：累计数量 + 最近几条。 */
+    private void refreshDownloadLog() {
+        if (downloadLogBox == null) return;
+        downloadLogBox.removeAllViews();
+        Prefs prefs = new Prefs(this);
+        String json = prefs.downloadsJson();
+        List<DownloadLog.Item> items = DownloadLog.parse(json);
+        int total = DownloadLog.totalCount(json);
+        downloadLogTitle.setText("下载记录 · 共 " + total + " 个文件");
+        if (items.isEmpty()) {
+            TextView empty = ui.text("还没有下载记录", 11.5f, ui.muted, false);
+            downloadLogBox.addView(empty);
+            return;
+        }
+        int n = Math.min(4, items.size());
+        for (int i = 0; i < n; i++) {
+            DownloadLog.Item it = items.get(i);
+            String name = it.title.isEmpty() ? "未命名" : it.title;
+            if (name.length() > 28) name = name.substring(0, 28) + "…";
+            TextView row = ui.text(name + "  ·  " + it.count + " 个", 12f, ui.muted, false);
+            row.setSingleLine(true);
+            downloadLogBox.addView(row);
+        }
+        if (items.size() > n) {
+            TextView more = ui.text("还有 " + (items.size() - n) + " 条…", 11f, ui.faint, false);
+            downloadLogBox.addView(more);
+        }
+        syncDownloadLogVisible();
     }
 
     /** 内容出现时淡入 + 上移，避免硬切。 */
@@ -1348,11 +1625,15 @@ public class MainActivity extends Activity {
     }
 
     private void refreshUpdateDot() {
-        if (updateDot == null) return;
         Updater.Info info = Updater.cached(this);
         boolean show = info != null && info.newerThan(Updater.installedCode(this))
                 && Prefs.get(this).skippedVersion() != info.versionCode;
-        updateDot.setVisibility(show ? View.VISIBLE : View.GONE);
+        if (updateDot != null) updateDot.setVisibility(show ? View.VISIBLE : View.GONE);
+        // 按钮文案也跟着变：光靠一个小红点不够明显
+        if (updateBtnField != null) {
+            updateBtnField.setText(show ? "发现新版本，点此更新" : "检查更新");
+            updateBtnField.setTextColor(show ? ui.danger : ui.accent);
+        }
     }
 
     /** 启动先看缓存清单（能秒弹），再后台静默刷新一次。 */
@@ -1501,12 +1782,21 @@ public class MainActivity extends Activity {
             it.putExtra(DownloadService.EXTRA_JSON, o.toString());
             if (Build.VERSION.SDK_INT >= 26) startForegroundService(it);
             else startService(it);
-            showProgress(0, "排队中…", "");
-            main.post(pollDownload);
+            // Service 是异步启动的：给轮询一段宽限期等它起来，
+            // 不然第一次轮询就看到「没任务」→ 进度条闪一下就消失。
+            bootWaitMs = 5000;
+            sawTask = false;
+            if (!downloadPolling) {
+                downloadPolling = true;
+                main.post(pollDownload);
+            }
         } catch (Exception e) {
             say("起后台下载失败：" + Net.describe(e));
         }
     }
+
+    /** 是否已有轮询循环在跑（避免多次 enqueue 叠加出多个循环）。 */
+    private boolean downloadPolling = false;
 
     /** Android 13+ 通知权限需运行时申请，否则前台服务无可见通知、容易被系统杀掉。 */
     private void ensureNotificationPermission() {
@@ -1528,6 +1818,10 @@ public class MainActivity extends Activity {
         final Parsed r = current;
         final int fqn = qn;
         final String name = currentTitle.isEmpty() ? "video" : currentTitle;
+
+        // 开新一轮：本次下载的计数从头算。
+        // 混合媒体（视频 + 图片）是同一批，要算进同一轮 —— 所以在起任务前只开一次。
+        DownloadService.startRound();
 
         // 混合媒体：视频 + 图片各起一个后台下载任务，用户点「保存全部」= 两边都保存
         if (r.mixed && r.fileUrl != null && !r.fileUrl.isEmpty()

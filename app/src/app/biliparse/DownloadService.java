@@ -3,6 +3,7 @@ package app.biliparse;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Intent;
 import android.os.Build;
@@ -28,6 +29,8 @@ public class DownloadService extends Service {
     public static final String KEY_SRC_URL = "srcUrl";
 
     private static final int NOTIF_ID = 0x5A1;
+    /** 完成通知用独立 ID：前台服务的通知会随 stopSelf 被系统收走，复用 ID 会把完成提示一起带走。 */
+    private static final int DONE_NOTIF_ID = 0x5A2;
     private static final String CHANNEL = "biliparse_download";
 
     /** 进度通知最小间隔：太密会白白吃掉 Binder IPC（原来 80ms 一次 = 12.5 次/秒）。 */
@@ -61,7 +64,40 @@ public class DownloadService extends Service {
         return TASKS.detail();
     }
 
+    /** 本轮一共保存了多少个文件（进行中的 + 已完成的）。 */
+    public static int totalSaved() {
+        return TASKS.roundSaved();
+    }
+
+    /** 本轮的失败原因（空 = 没失败）。 */
+    public static String roundError() {
+        return TASKS.roundError();
+    }
+
+    /** 本轮是否已经有任务跑完了（成功或失败）。 */
+    public static boolean roundHasResult() {
+        return TASKS.roundHasResult();
+    }
+
+    /**
+     * 开新一轮下载。
+     * 必须由「用户点一次下载」来触发，而不是每个任务各自开一轮 ——
+     * 混合媒体（视频 + 图片）是同一批，要算进同一轮。
+     */
+    public static void startRound() {
+        TASKS.newRound();
+    }
+
     private ExecutorService pool;
+    /**
+     * 已投递但还没被工作线程接手的任务数。
+     * 用它避免「任务表空了但还有 start intent 在途」时把服务停掉 ——
+     * 那样那个任务就永远不会执行（混合媒体的图片可能静默丢）。
+     */
+    private final java.util.concurrent.atomic.AtomicInteger pendingStarts =
+            new java.util.concurrent.atomic.AtomicInteger();
+    /** 本批下载里的错误信息：整批结束时用它发失败通知。 */
+    private volatile String lastError = "";
     /** 上一次真正发系统通知的时间；百分比没变也不重复发。 */
     private long lastNotifyAt;
     private int lastNotifyPct = -1;
@@ -77,12 +113,28 @@ public class DownloadService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        if (intent == null) return START_NOT_STICKY;
+        // startForeground 必须在 onStartCommand 里同步调用，不能推到工作线程：
+        // 1) startForegroundService 要求 5 秒内进入前台，否则系统抛
+        //    ForegroundServiceDidNotStartInTimeException 直接杀进程；
+        // 2) 池线程忙时（混合媒体一次占 2 个）可能排队几秒才轮到。
+        notifyStart("准备中…");
+        if (intent == null) {
+            // 系统会用 null intent 重建被杀的 Service —— 上面已经 startForeground 了，
+            // 这里直接停掉即可（不能直接 return，否则又变成「5 秒内没进前台」）。
+            stopSelf(startId);
+            return START_NOT_STICKY;
+        }
         final String json = intent.getStringExtra(EXTRA_JSON);
         if (json != null) {
             // 任务表在主线程同步登记：MainActivity 的轮询随时可能来问，
             // 如果等到工作线程里才登记，会有一个窗口期看到「没有任务」→ 进度条闪一下就没。
-            final long taskId = TASKS.add();
+            String title = "";
+            try {
+                title = new JSONObject(json).optString("title", "");
+            } catch (Throwable ignored) {
+            }
+            final long taskId = TASKS.add(title);
+            pendingStarts.incrementAndGet();
             pool.execute(() -> run(json, taskId));
         } else {
             stopSelf(startId);
@@ -93,9 +145,22 @@ public class DownloadService extends Service {
     /** 任务结束：从表里摘掉；表空了就停服务（否则前台服务会一直占着通知栏）。 */
     private void finishTask(long taskId) {
         TASKS.remove(taskId);
-        if (!TASKS.isRunning()) stopSelf();
+        // 只有「没有任务」且「没有待处理 intent」才停 —— 否则新投递的 start intent
+        // 还没来得及登记任务就被停掉，那个任务永远不会执行。
+        if (TASKS.isRunning() || pendingStarts.get() > 0) return;
+        // 整批都结束了才发完成通知：
+        // 之前是每个任务完成就发一次，混合媒体里图片先完成就会写「下载完成」，
+        // 可视频还在下 —— 用户以为全下完了。
+        int saved = TASKS.roundSaved();
+        String err = TASKS.roundError();
+        if (saved > 0) {
+            notifyDone("已保存 " + saved + " 个 · " + Downloader.destLabel(this));
+        } else if (!err.isEmpty()) {
+            notifyFail(err);
+        }
+        lastError = "";
+        stopSelf();
     }
-
     @Override
     public void onDestroy() {
         if (pool != null) pool.shutdownNow();
@@ -108,12 +173,14 @@ public class DownloadService extends Service {
     }
 
     private void run(String json, final long taskId) {
+        // title 要在 finally 里用（写持久化记录），所以提到 try 外面
+        String title = "";
         try {
             TASKS.update(taskId, 0, "准备中…", "");
             notifyStart("准备中…");
             JSONObject o = new JSONObject(json);
             String kind = o.optString("kind", "video");
-            String title = o.optString("title", "video");
+            title = o.optString("title", "video");
             String fileUrl = o.optString("fileUrl", "");
             String bvid = o.optString("bvid", "");
             long cid = o.optLong("cid", 0);
@@ -129,6 +196,7 @@ public class DownloadService extends Service {
                     if (url.isEmpty()) continue;
                     TASKS.update(taskId, i * 100 / Math.max(1, total),
                             "保存图片 " + (i + 1) + "/" + total, "");
+                    TASKS.setSavedCount(taskId, ok);
                     notifyProgress(i * 100 / Math.max(1, total),
                             "保存图片 " + (i + 1) + "/" + total, "");
                     try {
@@ -137,7 +205,7 @@ public class DownloadService extends Service {
                     } catch (Throwable ignored) {
                     }
                 }
-                notifyDone(ok + "/" + total + " 张已保存");
+                TASKS.setSavedCount(taskId, ok);
                 TASKS.update(taskId, 100, "完成", "");
                 return;
             }
@@ -146,12 +214,14 @@ public class DownloadService extends Service {
                 JSONObject data = Engine.getPlayUrl(bvid, cid, qn);
                 Stream st = pickStream(data);
                 if (st == null || st.videoUrl == null || st.videoUrl.isEmpty()) {
-                    notifyDone("没拿到播放地址");
+                    lastError = "没拿到播放地址";
+                    TASKS.setError(taskId, lastError);
                     return;
                 }
                 Downloader.Progress cb = (pct, stage, detail) ->
                         onTaskProgress(taskId, pct, stage, detail);
                 new Downloader().run(this, st, title, cb);
+                TASKS.setSavedCount(taskId, 1);
             } else if (!fileUrl.isEmpty()) {
                 // 抖音 / 微博这类直链几小时就过期：下载前用原始分享链接重新解析一次拿新直链
                 String fresh = refreshLink(srcUrl);
@@ -159,21 +229,35 @@ public class DownloadService extends Service {
                 Downloader.Progress cb = (pct, stage, detail) ->
                         onTaskProgress(taskId, pct, stage, detail);
                 Downloader.runSingle(this, fileUrl, title, cb);
+                TASKS.setSavedCount(taskId, 1);
             } else {
-                notifyDone("没有可下载的内容");
+                lastError = "没有可下载的内容";
+                TASKS.setError(taskId, lastError);
+                // 必须 return：否则会继续往下走到「已保存到…」，
+                // 明明什么都没下却告诉用户「已保存到「...」」（假成功）。
+                return;
             }
-            notifyDone("已保存到「" + Downloader.destLabel(this) + "」");
         } catch (Throwable e) {
-            notifyFail(describeError(e));
+            lastError = describeError(e);
+            TASKS.setError(taskId, lastError);
         } finally {
             TASKS.update(taskId, 100, "完成", "");
-            // 留一小会儿再摘掉：MainActivity 的轮询周期是 250ms，
-            // 立刻摘掉的话界面看不到 100% 就消失，用户以为没下完。
-            try {
-                Thread.sleep(600);
-            } catch (InterruptedException ignored) {
-            }
+            persistRecord(taskId, title);
+            pendingStarts.decrementAndGet();
             finishTask(taskId);
+        }
+    }
+
+    /** 把这次下载写进持久化记录（App 重开后还能看到存了几个）。 */
+    private void persistRecord(long taskId, String title) {
+        try {
+            int count = TASKS.savedCount(taskId);
+            if (count <= 0) return;
+            Prefs prefs = Prefs.get(this);
+            prefs.setDownloadsJson(DownloadLog.add(prefs.downloadsJson(), title, count,
+                    System.currentTimeMillis()));
+            prefs.addTotalDownloaded(count);
+        } catch (Throwable ignored) {
         }
     }
 
@@ -282,33 +366,55 @@ public class DownloadService extends Service {
         // 任务表由 onTaskProgress 负责更新；这里只发系统通知。
         // 进度回调很密（原来 80ms 一次）：百分比没变不发、且最多 350ms 一次，
         // 省掉大量无意义的 Binder IPC（12.5 次/秒 → 不到 3 次/秒）。
+        //
+        // 注意用的是「聚合进度」而不是单任务进度：
+        // 多个任务各发各的进度，通知里显示的百分比会跟 App 内的对不上，
+        // 而且「百分比没变就不发」的限流会吞掉另一个任务的同百分比更新 → 进度条卡住。
+        int agg = TASKS.pct();
         long now = android.os.SystemClock.elapsedRealtime();
-        if (pct == lastNotifyPct) return;
-        if (now - lastNotifyAt < NOTIFY_MIN_INTERVAL_MS && pct < 100) return;
+        if (agg == lastNotifyPct) return;
+        if (now - lastNotifyAt < NOTIFY_MIN_INTERVAL_MS && agg < 100) return;
         lastNotifyAt = now;
-        lastNotifyPct = pct;
+        lastNotifyPct = agg;
         NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
         if (nm == null) return;
+        // 标题里带上「已保存几个」：用户要能在状态栏直接看到数量
+        int saved = TASKS.roundSaved();
         Notification.Builder b = new Notification.Builder(this)
                 .setSmallIcon(android.R.drawable.stat_sys_download)
-                .setContentTitle("下载中 " + pct + "%")
+                .setContentTitle(saved > 0 ? "下载中 " + agg + "% · 已存 " + saved : "下载中 " + agg + "%")
                 .setContentText(stage)
                 .setOngoing(true)
-                .setProgress(100, pct, pct <= 0);
+                .setProgress(100, agg, agg <= 0);
         if (Build.VERSION.SDK_INT >= 26) b.setChannelId(CHANNEL);
         if (detail != null && !detail.isEmpty()) b.setSubText(detail);
         nm.notify(NOTIF_ID, b.build());
     }
 
+    /**
+     * 完成通知：常驻显示，用户要能一眼看到「一共存了几个」。
+     * 用另一个通知 ID —— 前台服务的通知会在 stopSelf 时被系统收走，
+     * 复用同一个 ID 的话完成提示会跟着一起消失（用户反馈「下完就没了」）。
+     */
     private void notifyDone(String text) {
         NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
         if (nm == null) return;
+        int saved = TASKS.totalSaved();
+        String content = saved > 0 ? "已保存 " + saved + " 个 · " + text : text;
+        Intent open = new Intent(this, MainActivity.class);
+        open.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        PendingIntent pi = PendingIntent.getActivity(this, 0, open,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         Notification.Builder b = new Notification.Builder(this)
                 .setSmallIcon(android.R.drawable.stat_sys_download_done)
                 .setContentTitle("下载完成")
-                .setContentText(text);
-        if (Build.VERSION.SDK_INT >= 26) b.setChannelId(CHANNEL); // 无渠道的通知在 Android 8+ 会被静默丢弃
-        nm.notify(NOTIF_ID, b.build());
+                .setContentText(text)
+                // 不用 ongoing：用户要能划掉它。但也不用 autoCancel ——
+                // 它得留在通知栏里，直到用户主动清理。
+                .setAutoCancel(false)
+                .setContentIntent(pi);     // 点通知回到 App 看记录
+        if (Build.VERSION.SDK_INT >= 26) b.setChannelId(CHANNEL);
+        nm.notify(DONE_NOTIF_ID, b.build());
     }
 
     private void notifyFail(String text) {
@@ -317,8 +423,9 @@ public class DownloadService extends Service {
         Notification.Builder b = new Notification.Builder(this)
                 .setSmallIcon(android.R.drawable.stat_notify_error)
                 .setContentTitle("下载失败")
-                .setContentText(text);
+                .setContentText(text)
+                .setAutoCancel(true);
         if (Build.VERSION.SDK_INT >= 26) b.setChannelId(CHANNEL);
-        nm.notify(NOTIF_ID, b.build());
+        nm.notify(DONE_NOTIF_ID, b.build());
     }
 }

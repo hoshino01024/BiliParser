@@ -181,4 +181,29 @@ public class Prefs implements ParseConfig {
     public void setHistoryJson(String json) {
         sp.edit().putString("history", json == null ? "[]" : json).apply();
     }
+
+    // ---------------- 下载记录 ----------------
+
+    /**
+     * 下载完成记录：JSON 数组，[{title,count,at}]。
+     * 持久化是为了 App 重开后还能看到「一共存了几个文件」——
+     * 通知栏的常驻提示会被用户清掉，软件里的记录是兜底。
+     */
+    public String downloadsJson() {
+        return sp.getString("downloads", "[]");
+    }
+
+    public void setDownloadsJson(String json) {
+        sp.edit().putString("downloads", json == null ? "[]" : json).apply();
+    }
+
+    /** 累计保存的文件总数（跨 App 重启累计）。 */
+    public int totalDownloaded() {
+        return sp.getInt("downloads_total", 0);
+    }
+
+    public void addTotalDownloaded(int n) {
+        if (n <= 0) return;
+        sp.edit().putInt("downloads_total", totalDownloaded() + n).apply();
+    }
 }

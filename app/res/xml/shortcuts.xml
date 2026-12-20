@@ -1,0 +1,74 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  桌面长按图标的快捷方式：直接进 App 解析对应平台的链接。
+  用户反馈「菜单里要展开才找得到」—— 长按桌面图标是更快的入口，
+  一步就能到「解析抖音」而不是先进 App 再点平台。
+-->
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <shortcut
+        android:shortcutId="parse_bili"
+        android:enabled="true"
+        android:icon="@drawable/ic_p_bili"
+        android:shortcutShortLabel="@string/sc_bili_short"
+        android:shortcutLongLabel="@string/sc_bili_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:data="biliparse://parse?platform=bili"
+            android:targetPackage="app.biliparse"
+            android:targetClass="app.biliparse.MainActivity" />
+    </shortcut>
+
+    <shortcut
+        android:shortcutId="parse_douyin"
+        android:enabled="true"
+        android:icon="@drawable/ic_p_douyin"
+        android:shortcutShortLabel="@string/sc_douyin_short"
+        android:shortcutLongLabel="@string/sc_douyin_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:data="biliparse://parse?platform=douyin"
+            android:targetPackage="app.biliparse"
+            android:targetClass="app.biliparse.MainActivity" />
+    </shortcut>
+
+    <shortcut
+        android:shortcutId="parse_xhs"
+        android:enabled="true"
+        android:icon="@drawable/ic_p_xhs"
+        android:shortcutShortLabel="@string/sc_xhs_short"
+        android:shortcutLongLabel="@string/sc_xhs_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:data="biliparse://parse?platform=xhs"
+            android:targetPackage="app.biliparse"
+            android:targetClass="app.biliparse.MainActivity" />
+    </shortcut>
+
+    <shortcut
+        android:shortcutId="parse_x"
+        android:enabled="true"
+        android:icon="@drawable/ic_p_x"
+        android:shortcutShortLabel="@string/sc_x_short"
+        android:shortcutLongLabel="@string/sc_x_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:data="biliparse://parse?platform=twitter"
+            android:targetPackage="app.biliparse"
+            android:targetClass="app.biliparse.MainActivity" />
+    </shortcut>
+
+    <shortcut
+        android:shortcutId="records"
+        android:enabled="true"
+        android:icon="@drawable/ic_records"
+        android:shortcutShortLabel="@string/sc_records_short"
+        android:shortcutLongLabel="@string/sc_records_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:data="biliparse://records"
+            android:targetPackage="app.biliparse"
+            android:targetClass="app.biliparse.MainActivity" />
+    </shortcut>
+
+</shortcuts>
