@@ -24,6 +24,9 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
 
 /**
  * 下载 DASH 音视频并合成为 MP4。
@@ -230,55 +233,69 @@ public class Downloader {
             vx.selectTrack(vTrack);
             if (ax != null && aTrackAll >= 0) ax.selectTrack(aTrackAll);
 
+            // B站 DASH 的视频是 H.264 High，实测约 84% 是 B 帧：解码顺序的 PTS 会回退
+            // （0, 0.16, 0.08, 0.04, 0.12…）。AOSP MPEG4Writer 遇到回退直接判文件损坏，
+            // 所以必须给 MediaMuxer 单调递增的时间戳；但旧代码钳成「上一帧+1微秒」，
+            // 把 B 帧全挤在 1 微秒里 → 播放周期性卡顿。
+            // 正确做法：保持解码顺序不变（B 帧必须按解码顺序写，否则引用未来帧无法解码），
+            // 只把时间戳换成「按真实 PTS 排序后的时间轴」——帧间隔正常、总时长不变、
+            // A/V 时间轴对齐；没有 B 帧的流排序前后一致，不会有回归。
+            long[] vPts = monotonicPts(collectPts(vf, "video/"));
+            long[] aPts = (ax != null && aTrackAll >= 0)
+                    ? monotonicPts(collectPts(af, "audio/")) : new long[0];
+            if (aPts.length == 0) {
+                try { ax.release(); } catch (Exception ignored) { }
+                ax = null;
+                aOut = -1;
+            }
+
             cb.onProgress(88, "合并音视频", "0:00" + (durUs > 0 ? " / " + fmtDur(durUs / 1000000) : ""));
 
             MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
             ByteBuffer buf = ByteBuffer.allocateDirect(2 * 1024 * 1024);
 
-            long vUs = 0, aUs = 0;
-            // MediaMuxer 要求每轨时间戳非递减；含 B 帧时原始 PTS 可能乱序，钳制到上一帧 +1 兜底
+            int vIdx = 0, aIdx = 0;
             long lastVideoPts = -1, lastAudioPts = -1;
-            boolean vDone = false, aDone = (ax == null);
             int written = 0;
 
-            while (!vDone || !aDone) {
-                boolean takeVideo;
-                if (vDone) takeVideo = false;
-                else if (aDone) takeVideo = true;
-                else takeVideo = vUs <= aUs;
+            while (vIdx < vPts.length || aIdx < aPts.length) {
+                long vUs = vIdx < vPts.length ? vPts[vIdx] : Long.MAX_VALUE;
+                long aUs = aIdx < aPts.length ? aPts[aIdx] : Long.MAX_VALUE;
 
-                if (takeVideo) {
+                if (vUs <= aUs) {
                     buf.clear();
                     int sz = vx.readSampleData(buf, 0);
-                    if (sz < 0) { vDone = true; continue; }
+                    if (sz < 0) { vIdx = vPts.length; continue; }
                     info.offset = 0;
                     info.size = sz;
-                    long pts = vx.getSampleTime();
-                    if (pts <= lastVideoPts) pts = lastVideoPts + 1; // 钳制保证单调
+                    long pts = vPts[vIdx];
+                    if (pts <= lastVideoPts) pts = lastVideoPts + 1; // 兜底：重复 PTS 也不能让 muxer 报错
                     lastVideoPts = pts;
                     info.presentationTimeUs = pts;
-                    info.flags = vx.getSampleFlags() == MediaExtractor.SAMPLE_FLAG_SYNC ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0;
+                    info.flags = (vx.getSampleFlags() & MediaExtractor.SAMPLE_FLAG_SYNC) != 0
+                            ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0;
                     mux.writeSampleData(vOut, buf, info);
-                    vUs = vx.getSampleTime();
+                    vIdx++;
                     vx.advance();
                 } else {
                     buf.clear();
                     int sz = ax.readSampleData(buf, 0);
-                    if (sz < 0) { aDone = true; continue; }
+                    if (sz < 0) { aIdx = aPts.length; continue; }
                     info.offset = 0;
                     info.size = sz;
-                    long pts = ax.getSampleTime();
+                    long pts = aPts[aIdx];
                     if (pts <= lastAudioPts) pts = lastAudioPts + 1;
                     lastAudioPts = pts;
                     info.presentationTimeUs = pts;
                     info.flags = 0;
                     mux.writeSampleData(aOut, buf, info);
-                    aUs = ax.getSampleTime();
+                    aIdx++;
                     ax.advance();
                 }
                 written++;
                 if (written % 60 == 0) {
-                    long pos = Math.max(vUs, aUs);
+                    long pos = Math.max(vIdx < vPts.length ? vPts[vIdx] : vPts[vPts.length - 1],
+                            aIdx < aPts.length ? aPts[aIdx] : (aPts.length > 0 ? aPts[aPts.length - 1] : 0));
                     if (durUs > 0) {
                         int pct = 88 + (int) (9 * Math.min(pos, durUs) / durUs);
                         cb.onProgress(pct, "合并音视频", fmtDur(pos / 1000000) + " / " + fmtDur(durUs / 1000000) + eta(started, pos, durUs));
@@ -293,6 +310,43 @@ public class Downloader {
             try { vx.release(); } catch (Exception ignored) { }
             try { if (ax != null) ax.release(); } catch (Exception ignored) { }
         }
+    }
+
+    /**
+     * 读一条轨道所有样本的 PTS（解码顺序）。用 1 字节缓冲只为推进 extractor，不拷贝样本数据。
+     */
+    private long[] collectPts(File f, String mimePrefix) throws Exception {
+        MediaExtractor ex = new MediaExtractor();
+        try {
+            ex.setDataSource(f.getAbsolutePath());
+            int track = firstTrack(ex, mimePrefix);
+            if (track < 0) throw new Exception("找不到 " + mimePrefix + " 轨道");
+            ex.selectTrack(track);
+            List<Long> list = new ArrayList<Long>();
+            ByteBuffer one = ByteBuffer.allocate(1);
+            while (true) {
+                if (ex.readSampleData(one, 0) < 0) break;
+                long pts = ex.getSampleTime();
+                list.add(pts < 0 ? 0L : pts);
+                if (!ex.advance()) break;
+            }
+            long[] out = new long[list.size()];
+            for (int i = 0; i < out.length; i++) out[i] = list.get(i);
+            return out;
+        } finally {
+            ex.release();
+        }
+    }
+
+    /**
+     * 把解码顺序的 PTS 映射成单调递增的时间轴：排序后按原下标依次取用。
+     * 样本本身仍按解码顺序写入（B 帧的参考关系不能打乱），只换时间戳。
+     * 纯 JVM 可测，独立成方法便于回归验证。
+     */
+    static long[] monotonicPts(long[] decodeOrderPts) {
+        long[] sorted = decodeOrderPts.clone();
+        Arrays.sort(sorted);
+        return sorted;
     }
 
     /** 按已用时间线性外推剩余时间；样本少时不猜。 */

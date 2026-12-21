@@ -92,6 +92,11 @@ java -cp "tcls:json.jar:$AJ" TestPreviewMedia
 javac -encoding UTF-8 -cp "tcls:json.jar:$AJ" -d tcls \
   /root/workspace/bili-android/app/src/app/biliparse/PagerView.java TestPagerMath.java
 java -cp "tcls:json.jar:$AJ" TestPagerMath
+
+# 下载合并的时间戳映射（B站 DASH 的 B 帧让解码顺序 PTS 回退，必须映射成单调时间轴）
+# 真机样本：avc1.64001F 前 8 帧解码顺序 PTS = 0,2560,1280,640,1920,7680,5120,3840
+python3 gen-monotonicpts.py
+javac -encoding UTF-8 MonotonicPts.java TestMergePts.java && java TestMergePts
 ```
 
 ## 说明
