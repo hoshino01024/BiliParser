@@ -6,6 +6,7 @@ MarkFailed.java
 FmtSpeed.java
 SafeName.java
 MixedMedia.java
+MonotonicPts.java
 # 陈旧残留与临时编译目录
 archive/
 app/
