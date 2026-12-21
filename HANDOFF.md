@@ -3,7 +3,14 @@
 > 手机端「视频解析」App：多平台聚合解析 + 原生播放器 + 下载。零依赖、无 Gradle、手写 View。
 > 旧版长篇历史见 git（bili-android 已建仓，首次提交即 v2.8.7 全量）与 CHANGELOG.txt。
 
-## ⚠️ 本地未发布版本（2026-12-21 晚，v3.3.5 / code 35）
+## ✅ 已发版 v3.3.5（2026-12-21 晚）—— 当前最新
+
+> - **发版状态**：GitHub Release `v3.3.5` 资产 `BiliParser-v35.apk`（185989 字节，sha256 `23c6ec4dc2e0dc79…`），`update.json` 匿名回读 v35/3.3.5/带签名/sha256 一致；内核 `core-v11.dex`（59584 字节，sha256 `2c034454c5307407…`）+ 签名 `core.json` 已上线（contents API 回读 v11 一致）。
+> - 源码已推送 main（commit `ae9df88` 功能 + `0b35814` 发布 + `0823c3b`/`8877b6f` 内核清单），工作树 clean。
+> - 发布踩坑：第一次跑 `publish-update.mjs` 时网络抖动，`fetch failed` 触发重试，第二次创建 Release 返回 422（tag 已存在）脚本误判退出；但 Release 其实已建好、无资产。重跑一次走「复用 Release」分支，全流程成功。**教训**：创建 Release 的 422 若因 tag 已存在应视为成功，下次网络差时可先查 Release 再决定。
+> - jsDelivr 缓存的 core.json 还是 v10（约 5 分钟缓存），contents API / raw 是 v11，App 用 raw 源不受影响。
+
+## ⚠️ 历史版本记录（v3.3.5 发版前，本地构建态）
 
 > v3.3.5 在 v3.3.4 基础上按用户第二轮真机反馈补：
 > 1. **主页入历史**：`openProfile` 里把主页链接记入 History（和单作品一样 url 去重、12 条上限），点历史条目走 `startParse` → 自动探测主页 → 跳回主页页。
