@@ -177,9 +177,6 @@ public class MainActivity extends Activity {
     private LinearLayout progressPanel;
     /** 进度面板的外层容器：独立于结果区，点「清空」也不会把下载进度藏掉。 */
     private LinearLayout progressHolder;
-    /** 下载记录区：显示累计数量和最近下载。 */
-    private TextView downloadLogTitle;
-    private LinearLayout downloadLogBox;
     private TextView progressStage;
     private TextView progressPct;
     private TextView progressDetail;
@@ -207,25 +204,7 @@ public class MainActivity extends Activity {
         // 通知权限提前申请：不要在首次点下载时才异步申请，
         // 那次前台服务的通知还没权限、不进通知栏（用户以为没进度）。
         ensureNotificationPermission();
-        // 有下载记录就把记录区亮出来（App 重开后也能看到「存过几个」）
-        showDownloadLogIfAny();
         checkUpdateOnLaunch();
-    }
-
-    /** 有下载记录时显示进度面板（只显示记录区，不显示进度条）。 */
-    private void showDownloadLogIfAny() {
-        try {
-            Prefs prefs = new Prefs(this);
-            if (DownloadLog.totalCount(prefs.downloadsJson()) <= 0) return;
-            progressHolder.setVisibility(View.VISIBLE);
-            progressPanel.setVisibility(View.VISIBLE);
-            progressStrip.setProgress(0);
-            progressStage.setText("下载记录");
-            progressPct.setText("");
-            progressDetail.setVisibility(View.GONE);
-            refreshDownloadLog();
-        } catch (Throwable ignored) {
-        }
     }
 
     /**
@@ -736,19 +715,6 @@ public class MainActivity extends Activity {
         progressHolder.addView(progressPanel,
                 new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        // 下载记录：独立于进度条的一层。
-        // 必须和进度条分开 —— hideProgress() 会把进度条藏掉，
-        // 如果记录区跟着藏，用户解析下一条就没法看「之前存过几个」了。
-        progressHolder.addView(ui.divider());
-        downloadLogTitle = ui.text("下载记录", 13, ui.ink, true);
-        progressHolder.addView(downloadLogTitle);
-        downloadLogBox = new LinearLayout(this);
-        downloadLogBox.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout.LayoutParams dlbLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        dlbLp.topMargin = ui.dp(6);
-        progressHolder.addView(downloadLogBox, dlbLp);
-
         playBtn.setOnClickListener(v -> startPlay());
         galleryBtn.setOnClickListener(v -> openGallery());
         downloadBtn.setOnClickListener(v -> startDownload());
@@ -1071,32 +1037,9 @@ public class MainActivity extends Activity {
         progressStrip.setProgress(pct);
     }
     private void hideProgress() {
-        // 只藏进度条那部分；下载记录区是常驻的（hideProgress 会 startParse 等处调用，
-        // 记录跟着藏就等于「解析下一条 → 之前的下载记录不见了」）。
         progressPanel.setVisibility(View.GONE);
+        progressHolder.setVisibility(View.GONE);
         progressStrip.reset();
-        syncDownloadLogVisible();
-    }
-
-    /** 下载记录区没有任何内容时，整块藏起来（免得空占地方）。 */
-    private void syncDownloadLogVisible() {
-        if (downloadLogBox == null || downloadLogTitle == null) return;
-        // 判断依据：记录列表里有没有真正的记录行
-        //（「还没有下载记录」这行是空状态提示，不算有内容）
-        boolean any = false;
-        for (int i = 0; i < downloadLogBox.getChildCount(); i++) {
-            View c = downloadLogBox.getChildAt(i);
-            if (!(c instanceof TextView)) continue;
-            CharSequence cs = ((TextView) c).getText();
-            if (cs != null && cs.length() > 0 && !"还没有下载记录".equals(cs.toString())) {
-                any = true;
-                break;
-            }
-        }
-        downloadLogTitle.setVisibility(any ? View.VISIBLE : View.GONE);
-        downloadLogBox.setVisibility(any ? View.VISIBLE : View.GONE);
-        boolean holderHasContent = progressPanel.getVisibility() == View.VISIBLE || any;
-        progressHolder.setVisibility(holderHasContent ? View.VISIBLE : View.GONE);
     }
 
     /**
@@ -1142,37 +1085,6 @@ public class MainActivity extends Activity {
             progressDetail.setVisibility(View.VISIBLE);
             say("下载失败：" + err);
         }
-        refreshDownloadLog();
-    }
-
-    /** 刷新下载记录区：累计数量 + 最近几条。 */
-    private void refreshDownloadLog() {
-        if (downloadLogBox == null) return;
-        downloadLogBox.removeAllViews();
-        Prefs prefs = new Prefs(this);
-        String json = prefs.downloadsJson();
-        List<DownloadLog.Item> items = DownloadLog.parse(json);
-        int total = DownloadLog.totalCount(json);
-        downloadLogTitle.setText("下载记录 · 共 " + total + " 个文件");
-        if (items.isEmpty()) {
-            TextView empty = ui.text("还没有下载记录", 11.5f, ui.muted, false);
-            downloadLogBox.addView(empty);
-            return;
-        }
-        int n = Math.min(4, items.size());
-        for (int i = 0; i < n; i++) {
-            DownloadLog.Item it = items.get(i);
-            String name = it.title.isEmpty() ? "未命名" : it.title;
-            if (name.length() > 28) name = name.substring(0, 28) + "…";
-            TextView row = ui.text(name + "  ·  " + it.count + " 个", 12f, ui.muted, false);
-            row.setSingleLine(true);
-            downloadLogBox.addView(row);
-        }
-        if (items.size() > n) {
-            TextView more = ui.text("还有 " + (items.size() - n) + " 条…", 11f, ui.faint, false);
-            downloadLogBox.addView(more);
-        }
-        syncDownloadLogVisible();
     }
 
     /** 内容出现时淡入 + 上移，避免硬切。 */
