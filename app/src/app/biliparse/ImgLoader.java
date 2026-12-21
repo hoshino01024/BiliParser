@@ -79,6 +79,7 @@ public final class ImgLoader {
     public static Bitmap decode(String rawUrl, int targetPx, int minThumbW) {
         if (rawUrl == null || rawUrl.isEmpty()) return null;
         HttpURLConnection c = null;
+        BufferedInputStream in = null;
         String url = thumbUrl(rawUrl, targetPx, minThumbW);
         try {
             c = openImage(url);
@@ -97,7 +98,7 @@ public final class ImgLoader {
                 }
             }
 
-            BufferedInputStream in = new BufferedInputStream(c.getInputStream(), 128 * 1024);
+            in = new BufferedInputStream(c.getInputStream(), 128 * 1024);
             in.mark(MARK_LIMIT);
             BitmapFactory.Options o = new BitmapFactory.Options();
             o.inJustDecodeBounds = true;
@@ -121,6 +122,10 @@ public final class ImgLoader {
         } catch (Throwable t) {
             return null;
         } finally {
+            // 显式关流：只 disconnect 连接不保证释放本地 InputStream 的 fd
+            if (in != null) {
+                try { in.close(); } catch (Throwable ignored) { }
+            }
             if (c != null) {
                 try { c.disconnect(); } catch (Throwable ignored) { }
             }

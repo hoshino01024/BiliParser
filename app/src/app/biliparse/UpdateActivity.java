@@ -307,6 +307,7 @@ public class UpdateActivity extends Activity {
             final String f = text;
             final boolean fok = ok;
             main.post(() -> {
+            if (isFinishing() || isDestroyed()) return;
                 coreBusy = false;
                 if (hotMsgText != null) {
                     hotMsgText.setText(f);
@@ -332,6 +333,7 @@ public class UpdateActivity extends Activity {
                 Updater.Info info = Updater.fetchVerified(this, source);
                 Updater.cache(this, info);
                 main.post(() -> {
+            if (isFinishing() || isDestroyed()) return;
                     busy = false;
                     checkBtn.setEnabled(true);
                     checkBtn.setAlpha(1f);
@@ -340,6 +342,7 @@ public class UpdateActivity extends Activity {
             } catch (Exception e) {
                 String msg = e.getMessage() == null ? e.toString() : e.getMessage();
                 main.post(() -> {
+            if (isFinishing() || isDestroyed()) return;
                     busy = false;
                     checkBtn.setEnabled(true);
                     checkBtn.setAlpha(1f);
@@ -413,11 +416,13 @@ public class UpdateActivity extends Activity {
         pool.execute(() -> {
             try {
                 Updater.download(this, info, dest, (pct, done, total) -> main.post(() -> {
+            if (isFinishing() || isDestroyed()) return;
                     bar.setProgress(pct);
                     pctText.setText(pct + "%  ·  "
                             + (done / 1024) + " / " + (total / 1024) + " KB");
                 }));
                 main.post(() -> {
+            if (isFinishing() || isDestroyed()) return;
                     busy = false;
                     checkBtn.setEnabled(true);
                     checkBtn.setAlpha(1f);
@@ -428,6 +433,7 @@ public class UpdateActivity extends Activity {
             } catch (Exception e) {
                 String msg = e.getMessage() == null ? e.toString() : e.getMessage();
                 main.post(() -> {
+            if (isFinishing() || isDestroyed()) return;
                     busy = false;
                     checkBtn.setEnabled(true);
                     checkBtn.setAlpha(1f);

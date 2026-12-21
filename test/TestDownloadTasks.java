@@ -143,6 +143,27 @@ public class TestDownloadTasks {
         // 累计数不受轮次影响
         eq("累计数含所有轮次", t4.totalSaved(), 2);
 
+        // ---- 跨轮归属（审查回归点）----
+        // 任务在上一轮 add，但用户又开新一轮后才结束：
+        // 它必须算到原来的轮次，不能混进新一轮。
+        DownloadTasks t5 = new DownloadTasks();
+        t5.newRound();                       // 第 1 轮
+        long oldTask = t5.add("旧任务");
+        t5.setSavedCount(oldTask, 7);
+        t5.newRound();                       // 第 2 轮开始，旧任务还没结束
+        ok("新一轮进行中，旧任务仍在跑", t5.isRunning());
+        t5.remove(oldTask);                  // 旧任务此时才结束
+        eq("旧任务算到第 1 轮，不污染第 2 轮", t5.roundSaved(), 0);
+        eq("第 2 轮无错误", t5.roundError(), "");
+        // 旧任务的记录在 recent 里仍带第 1 轮的标记（累计数含它）
+        eq("累计数仍含旧任务", t5.totalSaved(), 7);
+        // 第 2 轮自己的任务正常计数
+        long newTask = t5.add("新任务");
+        t5.setSavedCount(newTask, 2);
+        eq("第 2 轮自己的任务", t5.roundSaved(), 2);
+        t5.remove(newTask);
+        eq("第 2 轮结束后的正确数量", t5.roundSaved(), 2);
+
         System.out.println("pass=" + pass + " fail=" + fail);
         if (fail > 0) System.exit(1);
     }

@@ -206,4 +206,9 @@ public class Prefs implements ParseConfig {
         if (n <= 0) return;
         sp.edit().putInt("downloads_total", totalDownloaded() + n).apply();
     }
+
+    /** 直接设置累计数（调用方在锁内已算好，避免读-改-写竞态）。 */
+    public void setTotalDownloaded(int n) {
+        sp.edit().putInt("downloads_total", Math.max(0, n)).apply();
+    }
 }

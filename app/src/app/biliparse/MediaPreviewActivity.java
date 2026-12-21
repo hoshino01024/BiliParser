@@ -96,6 +96,7 @@ public class MediaPreviewActivity extends Activity {
             if (p.img != null) p.img.setImageDrawable(null);
         }
         pages.clear();
+        if (pager != null) pager.cancelAnimations();
         cache.evictAll();
         super.onDestroy();
     }
@@ -115,6 +116,25 @@ public class MediaPreviewActivity extends Activity {
     private void build() {
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
+
+        // intent 数据异常时（坏 JSON / 空媒体）不要建出 0 页的全黑空屏
+        if (media == null || media.total() == 0) {
+            TextView empty = ui.text("没有可预览的内容", 15, 0xFFFFFFFF, false);
+            empty.setGravity(Gravity.CENTER);
+            root.addView(empty, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            TextView close = ui.text("关闭", 14, 0xFFFFFFFF, true);
+            close.setPadding(ui.dp(20), ui.dp(12), ui.dp(20), ui.dp(12));
+            close.setBackground(ui.rippleBg(20));
+            close.setOnClickListener(v -> finish());
+            FrameLayout.LayoutParams clp = new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            clp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+            clp.bottomMargin = ui.dp(48);
+            root.addView(close, clp);
+            setContentView(root);
+            return;
+        }
 
         pager = new PagerView(this);
         pager.setOnPageChanged(i -> {
@@ -431,8 +451,9 @@ public class MediaPreviewActivity extends Activity {
                 final int target = Math.max(1080, getResources().getDisplayMetrics().widthPixels);
                 pool.execute(() -> {
                     final Bitmap bm = ImgLoader.decode(u, target);
-                    if (bm != null) cache.put(u, bm);
                     main.post(() -> {
+                        // LruCache 非线程安全：put 必须回到主线程
+                        if (bm != null) cache.put(u, bm);
                         next.loading = false;
                         if (isFinishing() || isDestroyed()) return;
                         if (bm != null && !next.loaded) {

@@ -63,16 +63,43 @@ public class Downloader {
         return Long.toString(System.nanoTime(), 36) + "-" + Long.toString(Thread.currentThread().getId(), 36);
     }
 
+    /**
+     * 清理上次下载被杀留下的残缺临时文件。
+     * 临时名每次都带 nanoTime 不同，进程被杀时 finally 的 delete 不执行，
+     * 老文件永远不会被下次命中 —— 按固定前缀扫一遍删掉，避免长期累积。
+     * 只删自己认识的临时前缀，不动别的文件。
+     */
+    private static void cleanStaleTemp(File dir) {
+        if (dir == null || !dir.isDirectory()) return;
+        String[] prefixes = {"v-", "a-", "out-", "single-", "img_", "aud_"};
+        File[] files = dir.listFiles();
+        if (files == null) return;
+        long now = System.currentTimeMillis();
+        for (File f : files) {
+            String n = f.getName();
+            for (String p : prefixes) {
+                if (n.startsWith(p) && now - f.lastModified() > 60_000L) {
+                    // 超过 1 分钟的临时文件：不可能是当前正在下的任务
+                    try { f.delete(); } catch (Throwable ignored) { }
+                    break;
+                }
+            }
+        }
+    }
+
     /** 完整流程：下载两条流 → 合成 → 写入下载目录。返回可播放的 Uri。 */
     public Uri run(Context ctx, Stream stream, String baseName, Progress cb) throws Exception {
         File dir = new File(ctx.getCacheDir(), "m4s");
         if (!dir.exists() && !dir.mkdirs()) throw new Exception("无法创建临时目录");
+        cleanStaleTemp(dir);
         String tag = uniq();
         File vf = new File(dir, "v-" + tag + ".m4s");
         File af = new File(dir, "a-" + tag + ".m4s");
         File out = new File(dir, "out-" + tag + ".mp4");
         try {
-            boolean hasAudio = stream.audioUrl != null;
+            // 音频 URL 必须是非空串：Engine.pickStream 在无音轨时可能填 ""，
+            // 只判 null 会把空串拿去 download("") → MalformedURLException。
+            boolean hasAudio = stream.audioUrl != null && !stream.audioUrl.isEmpty();
             long vsize = download(stream.videoUrl, vf, 2, hasAudio ? 64 : 86, cb, "下载视频流");
             long asize = 0;
             if (hasAudio) {
@@ -296,6 +323,7 @@ public class Downloader {
     public static Uri runSingle(Context ctx, String url, String baseName, Progress cb) throws Exception {
         File dir = new File(ctx.getCacheDir(), "m4s");
         if (!dir.exists() && !dir.mkdirs()) throw new Exception("无法创建临时目录");
+        cleanStaleTemp(dir);
         File f = new File(dir, "single-" + uniq() + ".mp4");
         try {
             long size = downloadTo(url, f, 2, 93, cb, "下载视频",
@@ -492,13 +520,14 @@ public class Downloader {
             c.setInstanceFollowRedirects(true);
             int code = c.getResponseCode();
             if (code != 200 && code != 206) return code;
-            InputStream in = c.getInputStream();
-            FileOutputStream fos = new FileOutputStream(dest);
-            byte[] buf = new byte[65536];
-            int n;
-            while ((n = in.read(buf)) > 0) fos.write(buf, 0, n);
-            fos.close();
-            in.close();
+            // try-with-resources：read/write 抛异常时两个句柄也会关闭，
+            // 否则网络抖动/磁盘满会泄漏 fd（批量保存图片时多次失败会耗尽 fd）。
+            try (InputStream in = c.getInputStream();
+                 FileOutputStream fos = new FileOutputStream(dest)) {
+                byte[] buf = new byte[65536];
+                int n;
+                while ((n = in.read(buf)) > 0) fos.write(buf, 0, n);
+            }
             return code;
         } finally {
             c.disconnect();
@@ -535,7 +564,13 @@ public class Downloader {
             }
             cv.clear();
             cv.put(MediaStore.Downloads.IS_PENDING, 0);
-            cr.update(uri, cv, null, null);
+            int updated = cr.update(uri, cv, null, null);
+            if (updated <= 0) {
+                // 复位失败（行被外部删/provider 异常）→ 文件停在 pending=1，
+                // 用户「下载完成」但 Downloads 里看不到。删掉条目并报错，别留孤儿。
+                try { cr.delete(uri, null, null); } catch (Exception ignored) { }
+                throw new Exception("写入下载目录失败（无法完成文件）");
+            }
             return uri;
         }
         File dir = new File(ctx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "BiliParser");

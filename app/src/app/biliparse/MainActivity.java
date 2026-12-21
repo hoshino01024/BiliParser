@@ -148,13 +148,26 @@ public class MainActivity extends Activity {
                 showProgress(0, "正在启动下载…", "");
                 main.postDelayed(this, 250);
             } else {
-                // 宽限期过了还没见到任务：不能就此停掉（那会让本次下载全程没有软件内进度）。
-                // 降速继续轮询，等 Service 真正起来。
+                // 宽限期过了还没见到任务：降速继续轮询，但必须有绝对超时 ——
+                // 否则 Service 启动失败/进程被杀/intent 丢失时，
+                // 这个 1 秒自循环会永久运行，界面永远卡在「正在启动下载…」。
+                if (System.currentTimeMillis() - pollStartAt > POLL_MAX_MS) {
+                    // 超时：明确告诉用户，停掉轮询，别留个假进度
+                    downloadPolling = false;
+                    main.removeCallbacks(pollDownload);
+                    hideProgress();
+                    say("下载未能启动，请重试");
+                    return;
+                }
                 showProgress(0, "正在启动下载…", "");
                 main.postDelayed(this, 1000);
             }
         }
     };
+    /** 下载轮询的绝对超时（毫秒）：超过就判定启动失败，避免永久自循环。 */
+    private static final long POLL_MAX_MS = 60_000L;
+    /** 本轮轮询开始时间。 */
+    private long pollStartAt;
     /** 本轮是否见到过正在跑的任务（用来区分「还没启动」和「已经下完」）。 */
     private boolean sawTask = false;
     /** 等待 Service 启动的宽限时长（毫秒）。 */
@@ -191,6 +204,9 @@ public class MainActivity extends Activity {
         buildUi();
         qn = Prefs.get(this).qn();
         handleIntent(getIntent());
+        // 通知权限提前申请：不要在首次点下载时才异步申请，
+        // 那次前台服务的通知还没权限、不进通知栏（用户以为没进度）。
+        ensureNotificationPermission();
         // 有下载记录就把记录区亮出来（App 重开后也能看到「存过几个」）
         showDownloadLogIfAny();
         checkUpdateOnLaunch();
@@ -337,17 +353,28 @@ public class MainActivity extends Activity {
     private String extractSharedText(Intent intent) {
         String s = intent.getStringExtra(Intent.EXTRA_TEXT);
         if (s != null && !s.trim().isEmpty()) return s;
+        StringBuilder sb = new StringBuilder();
         ArrayList<String> arr = intent.getStringArrayListExtra(Intent.EXTRA_TEXT);
         if (arr != null) {
-            StringBuilder sb = new StringBuilder();
             for (String x : arr) {
                 if (x == null || x.trim().isEmpty()) continue;
                 if (sb.length() > 0) sb.append('\n');
                 sb.append(x);
             }
-            if (sb.length() > 0) return sb.toString();
         }
-        return null;
+        // 部分 App 分享时传的是 ArrayList<CharSequence> 而不是 ArrayList<String>，
+        // getStringArrayListExtra 会返回 null → 上面捞不到，这里补一次。
+        if (sb.length() == 0) {
+            ArrayList<CharSequence> cs = intent.getCharSequenceArrayListExtra(Intent.EXTRA_TEXT);
+            if (cs != null) {
+                for (CharSequence x : cs) {
+                    if (x == null || x.toString().trim().isEmpty()) continue;
+                    if (sb.length() > 0) sb.append('\n');
+                    sb.append(x);
+                }
+            }
+        }
+        return sb.length() > 0 ? sb.toString() : null;
     }
 
     @Override
@@ -362,6 +389,16 @@ public class MainActivity extends Activity {
             if (!keep.isEmpty()) {
                 input.setText(keep);
                 input.setSelection(keep.length());
+            }
+            // buildUi 重建了整棵 View 树，解析结果会消失。
+            // 从设置页改主题返回时要把已有的结果重放回去，
+            // 否则用户看到的是「解析结果凭空没了」。
+            if (current != null && !busy) {
+                applyParsed(current);
+            } else if (busy) {
+                // 解析中切主题：骨架屏要重新亮起来，否则按钮能点但 startParse 被 busy 吞掉
+                showSkeleton(true);
+                setButtonsEnabled(false);
             }
         }
         refreshUpdateDot();
@@ -1072,6 +1109,8 @@ public class MainActivity extends Activity {
         downloadPolling = false;
         sawTask = false;
         bootWaitMs = 0;
+        // 停掉可能还在排队的轮询回调：finish 只应在真正结束时调用一次
+        main.removeCallbacks(pollDownload);
         int saved = DownloadService.totalSaved();
         String err = DownloadService.roundError();
         if (saved <= 0 && err.isEmpty()) {
@@ -1081,7 +1120,14 @@ public class MainActivity extends Activity {
         progressHolder.setVisibility(View.VISIBLE);
         progressPanel.setVisibility(View.VISIBLE);
         progressStrip.setProgress(saved > 0 ? 100 : 0);
-        if (saved > 0) {
+        if (saved > 0 && !err.isEmpty()) {
+            // 部分成功：有文件存下来了，但也有失败的，不能只说「下载完成」
+            progressStage.setText("部分完成 · 已保存 " + saved + " 个");
+            progressPct.setText("100%");
+            progressDetail.setText(err);
+            progressDetail.setVisibility(View.VISIBLE);
+            say(err);
+        } else if (saved > 0) {
             progressStage.setText("下载完成 · 已保存 " + saved + " 个");
             progressPct.setText("100%");
             progressDetail.setText("保存在「" + Downloader.destLabel(this) + "」");
@@ -1169,12 +1215,14 @@ public class MainActivity extends Activity {
             try {
                 final Parsed r = Engine.parseAuto(text, prefs);
                 main.post(() -> {
+                if (isFinishing() || isDestroyed()) return;
                     if (gen != parseGen) return; // 已被取消，别再改界面
                     applyParsed(r);
                 });
             } catch (Exception e) {
                 final String msg = Net.describe(e);
                 main.post(() -> {
+                if (isFinishing() || isDestroyed()) return;
                     if (gen != parseGen) return;
                     showSkeleton(false);
                     if (homeBox != null) homeBox.setVisibility(View.VISIBLE);
@@ -1502,6 +1550,7 @@ public class MainActivity extends Activity {
                 if (url == null || url.isEmpty()) throw new Exception("没有可复制的视频地址");
                 final String fUrl = url;
                 main.post(() -> {
+                if (isFinishing() || isDestroyed()) return;
                     copyText(fUrl);
                     busy = false;
                     setButtonsEnabled(true);
@@ -1510,6 +1559,7 @@ public class MainActivity extends Activity {
             } catch (Exception e) {
                 String msg = Net.describe(e);
                 main.post(() -> {
+                if (isFinishing() || isDestroyed()) return;
                     busy = false;
                     setButtonsEnabled(true);
                     say("复制失败：" + msg);
@@ -1529,6 +1579,7 @@ public class MainActivity extends Activity {
             try {
                 Downloader.saveImage(this, url, name);
                 main.post(() -> {
+                if (isFinishing() || isDestroyed()) return;
                     busy = false;
                     setButtonsEnabled(true);
                     say("封面已保存到「下载/BiliParser」");
@@ -1536,6 +1587,7 @@ public class MainActivity extends Activity {
             } catch (Exception e) {
                 String msg = Net.describe(e);
                 main.post(() -> {
+                if (isFinishing() || isDestroyed()) return;
                     busy = false;
                     setButtonsEnabled(true);
                     say("封面保存失败：" + msg);
@@ -1565,11 +1617,13 @@ public class MainActivity extends Activity {
         netPool.execute(() -> {
             Bitmap bmp = fetchBitmap(url);
             if (bmp != null) {
-                coverCache.put(url, bmp);
                 Bitmap fb = bmp;
                 final int accent = new Prefs(this).dynamicColor() ? extractAccent(fb) : 0;
                 main.post(() -> {
+                if (isFinishing() || isDestroyed()) return;
                     if (gen != coverGen) return;
+                    // LruCache 非线程安全：put 必须和 get 一样回到主线程做
+                    coverCache.put(url, fb);
                     cover.setImageBitmap(fb);
                     cover.setAlpha(0f);
                     cover.animate().alpha(1f).setDuration(320).start();
@@ -1647,6 +1701,7 @@ public class MainActivity extends Activity {
                 final int appliedCore = Updater.checkAndApplyCore(this);
                 if (appliedCore > 0) {
                     main.post(() -> {
+                if (isFinishing() || isDestroyed()) return;
                         say("解析内核已更新到 v" + appliedCore + "（免安装，已生效）");
                         refreshUpdateDot();
                     });
@@ -1666,6 +1721,7 @@ public class MainActivity extends Activity {
                 final Updater.Info info = Updater.fetchVerified(this, Updater.source(this));
                 Updater.cache(this, info);
                 main.post(() -> {
+                if (isFinishing() || isDestroyed()) return;
                     refreshUpdateDot();
                     maybeShowUpdateDialog(info);
                 });
@@ -1717,6 +1773,7 @@ public class MainActivity extends Activity {
                 JSONObject data = Engine.getPlayUrl(bv, fcid, fqn);
                 Stream stream = resolveStream(data);
                 main.post(() -> {
+                if (isFinishing() || isDestroyed()) return;
                     busy = false;
                     setButtonsEnabled(true);
                     playStream(stream);
@@ -1724,6 +1781,7 @@ public class MainActivity extends Activity {
             } catch (Exception e) {
                 String msg = Net.describe(e);
                 main.post(() -> {
+                if (isFinishing() || isDestroyed()) return;
                     busy = false;
                     setButtonsEnabled(true);
                     say("播放失败：" + msg);
@@ -1834,6 +1892,7 @@ public class MainActivity extends Activity {
             // 不然第一次轮询就看到「没任务」→ 进度条闪一下就消失。
             bootWaitMs = 5000;
             sawTask = false;
+            pollStartAt = System.currentTimeMillis();
             if (!downloadPolling) {
                 downloadPolling = true;
                 main.post(pollDownload);

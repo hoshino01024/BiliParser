@@ -36,6 +36,8 @@ public final class DownloadTasks {
         public volatile String title = "";
         /** 失败原因（空 = 没失败）。 */
         public volatile String error = "";
+        /** 这个任务属于哪一轮（add 时定死，remove 时不能取当时的 currentRound）。 */
+        public volatile long round;
     }
 
     /** 已完成任务的记录：下完后界面上还能看到「已保存 N 个」。 */
@@ -76,6 +78,9 @@ public final class DownloadTasks {
         long id = seq.getAndIncrement();
         State s = new State();
         s.title = title == null ? "" : title;
+        // 轮次在 add 时定死：用户可能在上一轮还没下完时又发起新一轮，
+        // 旧任务结束时不能算到新一轮头上。
+        s.round = currentRound;
         tasks.put(id, s);
         return id;
     }
@@ -108,7 +113,7 @@ public final class DownloadTasks {
     /** 本轮是否有失败的任务，以及第一个失败原因。 */
     public String roundError() {
         for (State t : tasks.values()) {
-            if (t.error != null && !t.error.isEmpty()) return t.error;
+            if (t.round == currentRound && t.error != null && !t.error.isEmpty()) return t.error;
         }
         synchronized (recent) {
             for (Done d : recent) {
@@ -150,8 +155,10 @@ public final class DownloadTasks {
         // 先加 recent 再从 tasks 摘掉：反过来会出现一个窗口期，
         // 该任务的计数在两张表里都不在 → 主线程读 roundSaved() 会少算 1。
         synchronized (recent) {
+            // 用任务自己的 round（add 时定死），不能用 currentRound ——
+            // 用户可能在它下载期间又开了新一轮，那时 currentRound 已经变了。
             recent.add(0, new Done(t.title, t.savedCount, System.currentTimeMillis(),
-                    currentRound, t.error));
+                    t.round, t.error));
             while (recent.size() > MAX_DONE) recent.remove(recent.size() - 1);
         }
         tasks.remove(id);
@@ -203,7 +210,10 @@ public final class DownloadTasks {
      */
     public int roundSaved() {
         int sum = 0;
-        for (State t : tasks.values()) sum += t.savedCount;
+        // 进行中的任务也要按轮次过滤：上一轮的旧任务可能还在跑，不能算进本轮
+        for (State t : tasks.values()) {
+            if (t.round == currentRound) sum += t.savedCount;
+        }
         synchronized (recent) {
             for (Done d : recent) {
                 if (d.round == currentRound) sum += d.savedCount;

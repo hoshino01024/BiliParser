@@ -115,18 +115,18 @@ public final class Engine {
         String sha = expectSha == null ? "" : expectSha.trim();
         if (sha.isEmpty()) {
             // 没有 sha256 的内核不给用：无法验证就没法确认文件没被换过
-            markCoreFailed(c, version);
+            markCoreFailedKeepOld(c, version);
             return false;
         }
         File dex = new File(new File(c.getFilesDir(), "core"), "core-" + version + ".dex");
         CoreApi impl = loadCoreFile(dex, sha);
         if (impl == null) {
-            markCoreFailed(c, version);
+            markCoreFailedKeepOld(c, version);
             return false;
         }
         // 内核内部报的版本必须和清单一致，否则说明下到的文件不是这个版本
         if (impl.coreVersion() != version || impl.coreVersion() <= CoreVersion.CORE) {
-            markCoreFailed(c, version);
+            markCoreFailedKeepOld(c, version);
             return false;
         }
         // 全部成功之后才写版本号 / sha256，避免出现「版本号是新的但内核加载不了」
@@ -137,6 +137,27 @@ public final class Engine {
         hot = impl;
         tried = true;
         return true;
+    }
+
+    /**
+     * 新内核升级失败：只按新版本记冷却，不动 prefs 里指向「上一个可用内核」的版本/sha。
+     *
+     * 不能复用 markCoreFailed —— 那个会把 coreVersion 清零，
+     * 导致一个坏的新版本连坐清掉正在正常工作的旧内核，
+     * 用户下次启动被强制降级到内置层，还 12 小时拿不回来。
+     */
+    static synchronized void markCoreFailedKeepOld(Context c, int version) {
+        if (c == null) return;
+        try {
+            FileOutputStream fos = new FileOutputStream(coreFailFile(c));
+            try {
+                fos.write((version + " " + System.currentTimeMillis()).getBytes("UTF-8"));
+                fos.flush();
+            } finally {
+                fos.close();
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     /**
@@ -411,8 +432,17 @@ public final class Engine {
                     return r;
                 }
             } catch (Throwable t) {
-                // 热更内核出错：先降级（后面不会再拿它试第二次），再走内置
-                disableHot(t);
+                // 关键：区分「内核代码坏了」和「解析业务失败」。
+                // 粘贴无效链接、网络不通、视频被删这些都会抛 Exception，
+                // 但那是正常的业务失败 —— 绝不能因此永久禁用热更内核
+                // （否则用户一次断网就被降级到旧内核 12 小时）。
+                // 只有 Error（LinkageError/NoSuchMethodError 等）才说明内核真的坏了。
+                if (t instanceof Error) {
+                    disableHot(t);
+                } else {
+                    // 业务失败：记住原始异常供诊断，但保留 hot 和 prefs
+                    lastCoreThrowable = t;
+                }
             }
         }
         try {

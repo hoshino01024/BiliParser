@@ -34,6 +34,11 @@ import android.widget.ImageView;
 
             /** 松手，vx 为横向速度（像素/秒，向右为正）。 */
             void onRelease(float vx);
+
+            /** 手势被系统打断（来电/通知栏）：让外层回弹，别卡在半页。 */
+            default void onCancel() {
+                onRelease(0f);
+            }
         }
 
         private final Matrix matrix = new Matrix();
@@ -86,6 +91,10 @@ import android.widget.ImageView;
         /** 清理所有 pending 回调，避免 Runnable 经 listener 持有 Activity。 */
         public void release() {
             handler.removeCallbacks(singleTap);
+            if (velocity != null) {
+                velocity.recycle();
+                velocity = null;
+            }
         }
 
         private float[] baseParams() {
@@ -206,6 +215,9 @@ import android.widget.ImageView;
                     if (velocity != null) velocity.recycle();
                     velocity = VelocityTracker.obtain();
                     velocity.addMovement(ev);
+                    // 上一次单击的 320ms 延迟回调还没触发就开始新手势 →
+                    // 取消它，否则拖动中控制栏会意外显隐。
+                    handler.removeCallbacks(singleTap);
                     downX = lastX = ev.getX();
                     downY = lastY = ev.getY();
                     totalDx = totalDy = 0;
@@ -316,6 +328,12 @@ import android.widget.ImageView;
                     if (velocity != null) {
                         velocity.recycle();
                         velocity = null;
+                    }
+                    // 手势被系统打断：若之前把拖动交给了外层，必须让它回弹，
+                    // 否则分页停在两页之间，后续点击位置全错乱。
+                    if (draggedOut) {
+                        draggedOut = false;
+                        if (listener != null) listener.onCancel();
                     }
                     return true;
                 }

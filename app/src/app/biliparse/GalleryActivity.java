@@ -111,7 +111,9 @@ public class GalleryActivity extends Activity {
             if (!movieMode || viewer.getVisibility() != View.VISIBLE) return;
             int next = viewerIndex + 1;
             if (next >= items.size()) next = 0;
-            loadViewer(next);
+            // 动图模式 1.5 秒一页，用缓存缩略图就够 ——
+            // 走 loadViewer() 会每张都下载解码全尺寸大图，流量和内存都浪费。
+            loadViewerQuick(next);
             main.postDelayed(this, 1500);
         }
     };
@@ -157,7 +159,17 @@ public class GalleryActivity extends Activity {
         movieMode = false;
         main.removeCallbacks(movieTick);
         main.removeCallbacksAndMessages(null);
-        if (view != null) view.release();
+        // 骨架屏的无限循环动画会强引用 View → GridView → Activity，
+        // 退出时若还有格子停在骨架屏（网络慢很常见），泄漏整个 Activity。
+        synchronized (pulses) {
+            for (android.animation.ObjectAnimator a : pulses) a.cancel();
+            pulses.clear();
+        }
+        if (view != null) {
+            view.release();
+            // 关闭大图后仍持有全尺寸 Bitmap（几 MB），回到网格继续浏览时一直占堆
+            view.setImageDrawable(null);
+        }
         releaseMusic();
         pool.shutdownNow();
         if (viewerPool != null) viewerPool.shutdownNow();
@@ -585,6 +597,56 @@ public class GalleryActivity extends Activity {
         });
     }
 
+    /**
+     * 动图模式专用：快速翻页，优先用缓存里的缩略图，不下载全尺寸大图。
+     * 1.5 秒一页的浏览速度根本看不出缩略图和原图的差别，
+     * 但每页都下原图会浪费大量流量（已知遗留问题）。
+     */
+    private void loadViewerQuick(final int index) {
+        if (items.isEmpty()) return;
+        final int i = Math.max(0, Math.min(items.size() - 1, index));
+        viewerIndex = i;
+        view.resetZoom();
+        viewerPos.setText((i + 1) + " / " + items.size());
+
+        final String url = items.get(i);
+        final Bitmap thumb = cache.get(url);
+        if (thumb != null) {
+            // 网格已经加载过这张的缩略图 → 直接用，零流量
+            view.setImageBitmap(thumb);
+            viewerBusy.setVisibility(View.GONE);
+            return;
+        }
+        // 没有缓存（比如这张图网格还没滚到过）→ 下一张小图，不追求原图清晰度
+        view.setImageDrawable(null);
+        viewerBusy.setText("加载中…");
+        viewerBusy.setVisibility(View.VISIBLE);
+        // 网格那边可能还在下这张图 → 先取消，避免同一 URL 被下两遍（ImgLoader 无磁盘缓存）
+        cancelGridTask(url);
+        final int gen = ++viewerGen;
+        final int target = Math.max(720, cellPx * 2);
+        viewerPool.execute(() -> {
+            if (gen != viewerGen) return;   // 已经翻页 → 不解码
+            final Bitmap bm = ImgLoader.decode(url, target, THUMB_MIN_W);
+            main.post(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                if (gen != viewerGen || viewerIndex != i || viewer.getVisibility() != View.VISIBLE) return;
+                if (bm != null) {
+                    view.setImageBitmap(bm);
+                    viewerBusy.setVisibility(View.GONE);
+                    // 按网格格子的尺寸缓存缩略图，下次循环到这张就能直接用
+                    Bitmap th = ImgLoader.thumbOf(bm, cellPx);
+                    if (th != null) {
+                        cache.put(url, th);
+                        applyThumb(url, th);
+                    }
+                } else {
+                    viewerBusy.setText("加载失败");
+                }
+            });
+        });
+    }
+
     // ---------------- 动图（自动翻页 + 音乐） ----------------
 
     private void toggleMovie() {
@@ -936,6 +998,10 @@ public class GalleryActivity extends Activity {
         }
     }
 
+    /** 所有正在跑的骨架屏动画，onDestroy 统一 cancel（无限动画会强引用整个界面）。 */
+    private final java.util.List<android.animation.ObjectAnimator> pulses =
+            new java.util.ArrayList<>();
+
     private void startPulse(View v) {
         Object tag = v.getTag();
         if (tag instanceof android.animation.ObjectAnimator) return;
@@ -945,13 +1011,16 @@ public class GalleryActivity extends Activity {
         a.setRepeatMode(android.animation.ValueAnimator.REVERSE);
         a.setRepeatCount(android.animation.ValueAnimator.INFINITE);
         v.setTag(a);
+        synchronized (pulses) { pulses.add(a); }
         a.start();
     }
 
     private void stopPulse(View v) {
         Object tag = v.getTag();
         if (tag instanceof android.animation.ObjectAnimator) {
-            ((android.animation.ObjectAnimator) tag).cancel();
+            android.animation.ObjectAnimator a = (android.animation.ObjectAnimator) tag;
+            a.cancel();
+            synchronized (pulses) { pulses.remove(a); }
             v.setTag(null);
         }
         v.setAlpha(1f);

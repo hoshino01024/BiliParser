@@ -133,9 +133,18 @@ public class DownloadService extends Service {
                 title = new JSONObject(json).optString("title", "");
             } catch (Throwable ignored) {
             }
-            final long taskId = TASKS.add(title);
+            // 先占住「在途」计数再加任务：堵住「start 已投递但任务还没登记」
+            // 这段窗口里 finishTask 误判为空、stopSelf 把在途任务丢掉的风险。
             pendingStarts.incrementAndGet();
-            pool.execute(() -> run(json, taskId));
+            final long taskId = TASKS.add(title);
+            try {
+                pool.execute(() -> run(json, taskId));
+            } catch (java.util.concurrent.RejectedExecutionException e) {
+                // 服务正在停：回滚计数，别让前台通知永久卡住
+                TASKS.remove(taskId);
+                pendingStarts.decrementAndGet();
+                throw e;
+            }
         } else {
             stopSelf(startId);
         }
@@ -153,7 +162,10 @@ public class DownloadService extends Service {
         // 可视频还在下 —— 用户以为全下完了。
         int saved = TASKS.roundSaved();
         String err = TASKS.roundError();
-        if (saved > 0) {
+        if (saved > 0 && !err.isEmpty()) {
+            // 部分成功：视频失败但图片成功（或反之），不能只说「下载完成」
+            notifyDone("部分完成：" + saved + " 个成功，" + err);
+        } else if (saved > 0) {
             notifyDone("已保存 " + saved + " 个 · " + Downloader.destLabel(this));
         } else if (!err.isEmpty()) {
             notifyFail(err);
@@ -191,9 +203,13 @@ public class DownloadService extends Service {
             if ("images".equals(kind) && images != null && images.length() > 0) {
                 int total = images.length();
                 int ok = 0;
+                int failed = 0;
                 for (int i = 0; i < total; i++) {
                     String url = images.optString(i, "");
-                    if (url.isEmpty()) continue;
+                    if (url.isEmpty()) {
+                        failed++;
+                        continue;
+                    }
                     TASKS.update(taskId, i * 100 / Math.max(1, total),
                             "保存图片 " + (i + 1) + "/" + total, "");
                     TASKS.setSavedCount(taskId, ok);
@@ -202,17 +218,30 @@ public class DownloadService extends Service {
                     try {
                         Downloader.saveImage(this, url, title + "_" + (i + 1));
                         ok++;
-                    } catch (Throwable ignored) {
+                    } catch (Throwable e) {
+                        // 以前直接 ignored：全部图片失败时既不记错误也不发通知，
+                        // 用户看到的就是「进度一消失，什么都没有」。
+                        failed++;
+                        if (TASKS.savedCount(taskId) == 0) {
+                            lastError = "图片保存失败";
+                        }
                     }
                 }
                 TASKS.setSavedCount(taskId, ok);
+                if (failed > 0) {
+                    String msg = ok > 0
+                            ? ok + " 张成功，" + failed + " 张失败"
+                            : failed + " 张图片保存失败";
+                    TASKS.setError(taskId, msg);
+                    lastError = msg;
+                }
                 TASKS.update(taskId, 100, "完成", "");
                 return;
             }
 
             if (!bvid.isEmpty()) {
                 JSONObject data = Engine.getPlayUrl(bvid, cid, qn);
-                Stream st = pickStream(data);
+                Stream st = pickStream(data, qn);
                 if (st == null || st.videoUrl == null || st.videoUrl.isEmpty()) {
                     lastError = "没拿到播放地址";
                     TASKS.setError(taskId, lastError);
@@ -248,15 +277,23 @@ public class DownloadService extends Service {
         }
     }
 
+    /** 下载记录的读-改-写必须是原子的：3 个线程并发结束时都在写同一份 JSON。 */
+    private static final Object RECORD_LOCK = new Object();
+
     /** 把这次下载写进持久化记录（App 重开后还能看到存了几个）。 */
     private void persistRecord(long taskId, String title) {
         try {
             int count = TASKS.savedCount(taskId);
             if (count <= 0) return;
-            Prefs prefs = Prefs.get(this);
-            prefs.setDownloadsJson(DownloadLog.add(prefs.downloadsJson(), title, count,
-                    System.currentTimeMillis()));
-            prefs.addTotalDownloaded(count);
+            synchronized (RECORD_LOCK) {
+                Prefs prefs = Prefs.get(this);
+                // 整段「读 → 算 → 写」在一把锁内完成，否则两个任务同时结束时
+                // 后写的会覆盖先写的，记录里只剩一个任务的数。
+                String json = DownloadLog.add(prefs.downloadsJson(), title, count,
+                        System.currentTimeMillis());
+                prefs.setDownloadsJson(json);
+                prefs.setTotalDownloaded(prefs.totalDownloaded() + count);
+            }
         } catch (Throwable ignored) {
         }
     }
@@ -296,39 +333,22 @@ public class DownloadService extends Service {
         return "";
     }
 
-    /** 从 dash 里挑 mp4 视频轨 + 最高码率音频轨。 */
-    private Stream pickStream(JSONObject play) {
+    /**
+     * 从 play 响应里挑视频/音频流。
+     *
+     * 关键：必须复用 Engine.pickStream（播放用的是同一份），
+     * 别在这里另写一份 —— 之前这份只收 .mp4，而 B 站 DASH 的
+     * baseUrl 全是 .m4s 分片，结果「从 DASH 走下载从未成功过」。
+     */
+    private Stream pickStream(JSONObject play, int qn) {
+        JSONObject dash = play == null ? null : play.optJSONObject("dash");
+        if (dash == null) return null;
         try {
-            JSONObject dash = play.optJSONObject("dash");
-            if (dash == null) return null;
-            JSONArray vs = dash.optJSONArray("video");
-            JSONArray as = dash.optJSONArray("audio");
-            if (vs == null || vs.length() == 0) return null;
-            Stream st = new Stream();
-            st.videoUrl = bestMp4(vs);
-            if (as != null && as.length() > 0) st.audioUrl = bestMp4(as);
-            return st;
-        } catch (Throwable e) {
-            return null;
+            Stream st = Engine.pickStream(dash, qn);
+            if (st != null && st.videoUrl != null && !st.videoUrl.isEmpty()) return st;
+        } catch (Throwable ignored) {
         }
-    }
-
-    private String bestMp4(JSONArray arr) {
-        String best = "";
-        long bestBr = -1;
-        for (int i = 0; i < arr.length(); i++) {
-            JSONObject o = arr.optJSONObject(i);
-            if (o == null) continue;
-            String u = o.optString("baseUrl", o.optString("base_url", ""));
-            if (u == null || u.isEmpty()) continue;
-            if (!u.contains(".mp4")) continue;
-            long br = o.optLong("bandwidth", 0);
-            if (br >= bestBr) {
-                bestBr = br;
-                best = u;
-            }
-        }
-        return best;
+        return null;
     }
 
     // ---------------- 通知 ----------------

@@ -161,6 +161,21 @@ public class PagerView extends FrameLayout {
         return next;
     }
 
+    @Override
+    protected void onDetachedFromWindow() {
+        super.onDetachedFromWindow();
+        // 销毁瞬间若正在翻页动画，Runnable 会继续跑完并持有 listener→Activity
+        cancelAnimations();
+    }
+
+    /** 取消正在跑的翻页动画（Activity.onDestroy 也可调用）。 */
+    public void cancelAnimations() {
+        if (snapAnim != null) {
+            removeCallbacks(snapAnim);
+            snapAnim = null;
+        }
+    }
+
     /** 横向拖动（由页面调用）。 */
     public void onDrag(float dx) {
         if (count <= 1) return;

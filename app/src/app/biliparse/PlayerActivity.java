@@ -1,13 +1,19 @@
 package app.biliparse;
 
 import android.app.Activity;
+import android.content.Context;
 import android.content.pm.ActivityInfo;
 import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.Matrix;
 import android.graphics.SurfaceTexture;
 import android.graphics.drawable.GradientDrawable;
+import android.media.AudioManager;
+import android.media.AudioFocusRequest;
 import android.media.MediaPlayer;
+import android.content.IntentFilter;
+import android.content.BroadcastReceiver;
+import android.content.Intent;
 import android.media.PlaybackParams;
 import android.net.Uri;
 import android.os.Bundle;
@@ -96,6 +102,20 @@ public class PlayerActivity extends Activity {
     private String audioUrl;
     private boolean loop;
     private int retryCount;
+
+    // 音频焦点：来电/闹钟/其他 App 抢焦点时暂停，避免"电话接通了视频还在响"
+    private AudioManager audioManager;
+    private AudioFocusRequest focusRequest;
+    private boolean focusHeld;
+    private boolean pausedByFocusLoss;  // 焦点丢失导致的暂停（焦点回来时自动续播）
+    private final BroadcastReceiver noisyReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            // 拔耳机：立即暂停，并从桌面消失的声音不会突然从扬声器爆出来
+            if (playing) pauseForFocusLoss();
+        }
+    };
+    private boolean noisyRegistered;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -435,6 +455,13 @@ public class PlayerActivity extends Activity {
                     applyScale();
                     if (resumePos > 0) {
                         // started 已为 true，maybeStart 会跳过；这里直接续播两个轨
+                        // video.reset() 清掉了倍速，必须重新应用（否则视频 1x、音频原倍速 → 音画错位）
+                        applySpeed(SPEEDS[speedIdx]);
+                        if (!requestFocus()) {
+                            playing = false;
+                            updatePlayBtn();
+                            return;
+                        }
                         try {
                             video.seekTo(resumePos);
                             if (hasAudio && audio != null) {
@@ -646,6 +673,14 @@ public class PlayerActivity extends Activity {
             updatePlayBtn();
             return;
         }
+        // 自动播放也要先拿音频焦点：拿不到就停在暂停态，
+        // 否则来电时视频还在响（用户反馈过的问题）。
+        if (!requestFocus()) {
+            playing = false;
+            centerText.setVisibility(View.GONE);
+            updatePlayBtn();
+            return;
+        }
         try {
             if (hasAudio && audio != null) audio.start();
             video.start();
@@ -711,10 +746,10 @@ public class PlayerActivity extends Activity {
         if (!started) return;
         try {
             if (playing) {
-                if (video != null) video.pause();
-                if (hasAudio && audio != null) audio.pause();
-                playing = false;
+                pausePlayback();
             } else {
+                // 恢复播放前先拿音频焦点：拿不到就不播（来电/其他 App 正在出声）
+                if (!requestFocus()) return;
                 if (ended) {
                     ended = false;
                     seekTo(0);
@@ -722,6 +757,7 @@ public class PlayerActivity extends Activity {
                 if (video != null) video.start();
                 if (hasAudio && audio != null) audio.start();
                 playing = true;
+                pausedByFocusLoss = false;
                 main.removeCallbacks(ticker);
                 main.post(ticker);
             }
@@ -729,6 +765,102 @@ public class PlayerActivity extends Activity {
         }
         updatePlayBtn();
         scheduleHide();
+    }
+
+    /** 只暂停播放器，不改焦点持有状态（焦点丢失时调用）。 */
+    private void pausePlayback() {
+        try {
+            if (video != null) video.pause();
+            if (hasAudio && audio != null) audio.pause();
+        } catch (Exception ignored) {
+        }
+        playing = false;
+    }
+
+    /** 焦点丢失导致的暂停：记下标记，焦点回来时自动续播。 */
+    private void pauseForFocusLoss() {
+        if (!playing) return;
+        pausePlayback();
+        pausedByFocusLoss = true;
+        updatePlayBtn();
+    }
+
+    // ---------------- 音频焦点 ----------------
+
+    private final AudioManager.OnAudioFocusChangeListener focusListener = new AudioManager.OnAudioFocusChangeListener() {
+        @Override
+        public void onAudioFocusChange(int change) {
+            if (released) return;
+            switch (change) {
+                case AudioManager.AUDIOFOCUS_LOSS:
+                case AudioManager.AUDIOFOCUS_LOSS_TRANSIENT:
+                    // 来电/闹钟：暂停。短暂丢失（LOSS_TRANSIENT）回来后自动续播，
+                    // 永久丢失（LOSS）回来后不自动续播，让用户自己点。
+                    main.post(() -> {
+                        pauseForFocusLoss();
+                        if (change == AudioManager.AUDIOFOCUS_LOSS) pausedByFocusLoss = false;
+                    });
+                    break;
+                case AudioManager.AUDIOFOCUS_GAIN:
+                    main.post(() -> {
+                        if (pausedByFocusLoss && !released && started) {
+                            // 焦点回来了：恢复音量并续播
+                            if (video != null) video.setVolume(1f, 1f);
+                            if (hasAudio && audio != null) audio.setVolume(1f, 1f);
+                            togglePlay();
+                        }
+                    });
+                    break;
+                case AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK:
+                    // 导航语音等：降低音量而不是暂停
+                    main.post(() -> {
+                        if (video != null) video.setVolume(0.2f, 0.2f);
+                        if (hasAudio && audio != null) audio.setVolume(0.2f, 0.2f);
+                    });
+                    break;
+            }
+        }
+    };
+
+    /** 申请音频焦点。成功返回 true；失败时不该开始播放。 */
+    private boolean requestFocus() {
+        if (audioManager == null) {
+            audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+        }
+        if (audioManager == null) return true;  // 拿不到服务就放行，别挡住播放
+        int result;
+        if (android.os.Build.VERSION.SDK_INT >= 26) {
+            if (focusRequest == null) {
+                AudioFocusRequest.Builder b = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                        .setOnAudioFocusChangeListener(focusListener)
+                        .setAcceptsDelayedFocusGain(false);
+                if (android.os.Build.VERSION.SDK_INT >= 29) {
+                    b.setAudioAttributes(new android.media.AudioAttributes.Builder()
+                            .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                            .setContentType(android.media.AudioAttributes.CONTENT_TYPE_MOVIE).build());
+                }
+                focusRequest = b.build();
+            }
+            result = audioManager.requestAudioFocus(focusRequest);
+        } else {
+            result = audioManager.requestAudioFocus(focusListener,
+                    AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN);
+        }
+        focusHeld = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
+        return focusHeld;
+    }
+
+    private void abandonFocus() {
+        if (audioManager == null || !focusHeld) return;
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= 26 && focusRequest != null) {
+                audioManager.abandonAudioFocusRequest(focusRequest);
+            } else {
+                audioManager.abandonAudioFocus(focusListener);
+            }
+        } catch (Exception ignored) {
+        }
+        focusHeld = false;
     }
 
     private void seekTo(int ms) {
@@ -745,12 +877,16 @@ public class PlayerActivity extends Activity {
     }
 
     private int positionMs() {
+        // 以视频轨为主时钟（音画纠偏本来就拿视频当主钟）。
+        // 之前优先取音频位置：音轨比视频短时 audio 停在末尾，进度条会冻结最后 1~2 秒。
+        int vp = -1;
         try {
-            if (hasAudio && audio != null) return audio.getCurrentPosition();
+            if (video != null) vp = video.getCurrentPosition();
         } catch (Exception ignored) {
         }
+        if (vp >= 0) return vp;
         try {
-            if (video != null) return video.getCurrentPosition();
+            if (hasAudio && audio != null) return audio.getCurrentPosition();
         } catch (Exception ignored) {
         }
         return 0;
@@ -882,9 +1018,32 @@ public class PlayerActivity extends Activity {
     }
 
     @Override
+    protected void onStart() {
+        super.onStart();
+        try {
+            registerReceiver(noisyReceiver,
+                    new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY));
+            noisyRegistered = true;
+        } catch (Throwable ignored) {
+        }
+    }
+
+    @Override
+    protected void onStop() {
+        if (noisyRegistered) {
+            try {
+                unregisterReceiver(noisyReceiver);
+            } catch (Throwable ignored) {
+            }
+            noisyRegistered = false;
+        }
+        super.onStop();
+    }
+
+    @Override
     protected void onPause() {
         super.onPause();
-        if (playing) togglePlay();
+        if (playing) pausePlayback();
         else if (!started) pauseOnStart = true;
     }
 
@@ -902,6 +1061,7 @@ public class PlayerActivity extends Activity {
         released = true;
         main.removeCallbacksAndMessages(null);
         playing = false;
+        abandonFocus();
         try {
             if (video != null) {
                 video.reset();

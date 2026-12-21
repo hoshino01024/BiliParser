@@ -133,10 +133,12 @@ public final class Updater {
             InputStream in = code >= 400 ? c.getErrorStream() : c.getInputStream();
             if (in == null || code >= 400) throw new Exception("HTTP " + code);
             ByteArrayOutputStream bos = new ByteArrayOutputStream();
-            byte[] buf = new byte[16384];
-            int n;
-            while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
-            in.close();
+            // try-with-resources：read 抛异常时也会关流（只 disconnect 不保证释放 fd）
+            try (InputStream src = in) {
+                byte[] buf = new byte[16384];
+                int n;
+                while ((n = src.read(buf)) > 0) bos.write(buf, 0, n);
+            }
             String body = new String(bos.toByteArray(), "UTF-8").trim();
             if (body.isEmpty()) throw new Exception("返回空内容");
             return body;
@@ -337,13 +339,13 @@ public final class Updater {
         try {
             int code = c.getResponseCode();
             if (code != 200 && code != 206) throw new Exception("内核下载失败（HTTP " + code + "）");
-            InputStream in = c.getInputStream();
-            FileOutputStream fos = new FileOutputStream(dest);
-            byte[] buf = new byte[65536];
-            int n;
-            while ((n = in.read(buf)) > 0) fos.write(buf, 0, n);
-            fos.close();
-            in.close();
+            // try-with-resources：网络抖动/磁盘满时异常路径也会关掉两个句柄
+            try (InputStream in = c.getInputStream();
+                 FileOutputStream fos = new FileOutputStream(dest)) {
+                byte[] buf = new byte[65536];
+                int n;
+                while ((n = in.read(buf)) > 0) fos.write(buf, 0, n);
+            }
         } finally {
             c.disconnect();
         }
@@ -501,25 +503,25 @@ public final class Updater {
             if (code != 200 && code != 206) throw new Exception("下载失败（HTTP " + code + "）");
             long total = c1.getContentLengthLong();
             if (total <= 0 && expectSize > 0) total = expectSize;
-            InputStream in = c1.getInputStream();
-            FileOutputStream fos = new FileOutputStream(dest);
-            byte[] buf = new byte[65536];
-            long done = 0;
-            int n;
-            int lastPct = -1;
-            while ((n = in.read(buf)) > 0) {
-                fos.write(buf, 0, n);
-                done += n;
-                if (cb != null && total > 0) {
-                    int pct = (int) (done * 100 / total);
-                    if (pct != lastPct) {
-                        lastPct = pct;
-                        cb.onProgress(pct, done, total);
+            // try-with-resources：异常路径也要关流，避免批量下载失败时耗尽 fd
+            try (InputStream in = c1.getInputStream();
+                 FileOutputStream fos = new FileOutputStream(dest)) {
+                byte[] buf = new byte[65536];
+                long done = 0;
+                int n;
+                int lastPct = -1;
+                while ((n = in.read(buf)) > 0) {
+                    fos.write(buf, 0, n);
+                    done += n;
+                    if (cb != null && total > 0) {
+                        int pct = (int) (done * 100 / total);
+                        if (pct != lastPct) {
+                            lastPct = pct;
+                            cb.onProgress(pct, done, total);
+                        }
                     }
                 }
             }
-            fos.close();
-            in.close();
         } finally {
             c1.disconnect();
         }

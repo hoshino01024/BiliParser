@@ -307,18 +307,24 @@ public abstract class Provider {
                     return r;
                 } catch (Exception e) {
                     errors.put(p.name, e);
-                    markFailed(cfg, p);
+                    // 被取消（另一个接口赢了）的接口是健康的，不能给它记失败惩罚。
+                    // 否则健康的接口仅仅因为输掉竞速就被沉到速度排序底部。
+                    if (!Thread.currentThread().isInterrupted()) markFailed(cfg, p);
                     throw e;
                 }
             });
             owner.put(f, p);
         }
         try {
-            while (true) {
+            // 必须记录「还有几个任务没消费」：poll(timeout) 在队列空时会阻塞到 timeout 用完，
+            // 不计数的话所有接口秒内全失败后还会干等到 45 秒总预算（把预算当成最短等待了）。
+            int remaining = rest.size();
+            while (remaining > 0) {
                 long left = deadline - System.currentTimeMillis();
                 if (left <= 0) break;
                 Future<Parsed> f = cs.poll(left, TimeUnit.MILLISECONDS);
                 if (f == null) break;   // 总预算用完
+                remaining--;            // 消费一个就减一个，全消费完立即退出
                 Provider p = owner.get(f);
                 try {
                     Parsed r = f.get();

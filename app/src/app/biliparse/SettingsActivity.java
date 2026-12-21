@@ -437,6 +437,7 @@ public class SettingsActivity extends Activity {
             final String f = text;
             final long fm = ms;
             main.post(() -> {
+            if (isFinishing() || isDestroyed()) return;
                 TextView tv = statusViews.get(p.id);
                 if (tv != null) {
                     tv.setText(f);
