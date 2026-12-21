@@ -156,6 +156,12 @@ public final class KuaishouApi {
             p.width = photo.optInt("photoWidth", 0);
             p.height = photo.optInt("photoHeight", 0);
         }
+        // 作品统计（快手单作品页字段）
+        p.viewCount = photo.optLong("viewCount", 0);
+        p.likeCount = photo.optLong("likeCount", 0);
+        p.commentCount = photo.optLong("commentCount", 0);
+        p.forwardCount = photo.optLong("forwardCount", 0);
+        p.favoriteCount = photo.optLong("collectCount", 0);
 
         List<String> imgs = new ArrayList<>();
         if (atlas != null) {

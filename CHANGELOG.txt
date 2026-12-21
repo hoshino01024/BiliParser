@@ -1,3 +1,10 @@
+v3.3.6：单视频解析显示统计数据（未发布）
+· 新增：解析结果参数行显示播放/点赞/收藏/评论/分享/投币/弹幕（有就显示，自动万/亿缩写）
+· 新增：Parsed 新增 favoriteCount/coinCount/danmakuCount；viewCount/likeCount/commentCount/forwardCount 启用
+· 适配平台：B站官方(stat.view/like/favorite/reply/coin/share/danmaku)、BugPk 全系(多候选字段名容错)、快手本地(单作品页)、X(favorite=点赞/bookmark=收藏/views.count=播放)、Tikwm(play/digg/comment/share/collect)、微博(numbers 嵌套)
+· 内核升 v12（解析层改动必须重建内核）：新增 fillStats/fillXStats 容错提取，多次调用不被 0 覆盖
+· 测试：新增 TestStats 22 断言（各平台字段映射/容错/空对象），全套 8 组全绿
+
 v3.3.5 验证补充：用真实视频号主页（jojo玩转龙虾，v.kuaishou.com/KNNVSrkx）验证 —— 15 条作品全部 photoType=VIDEO 且 mainMvUrls 为空，正是「视频误判成图集」根因；photoType 判别 15/15 全判成视频。两个真实 fixture（图集号+视频号）入库，TestProfileParse 扩到 211 断言全绿。
 
 v3.3.5：主页历史 + 统计数据 + 视频角标（未发布，本地构建）

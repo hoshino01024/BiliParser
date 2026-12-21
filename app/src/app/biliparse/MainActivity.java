@@ -1276,6 +1276,14 @@ public class MainActivity extends Activity {
             if (r.durationMs > 0) facts.add(fmtDur(r.durationMs / 1000));
             if (r.width > 0 && r.height > 0) facts.add(r.width + "×" + r.height);
         }
+        // 作品统计（尽力而为，有就显示）：播放 / 点赞 / 收藏 / 评论 / 分享
+        if (r.viewCount > 0) facts.add("▶ " + fmtCount(r.viewCount));
+        if (r.likeCount > 0) facts.add("♥ " + fmtCount(r.likeCount));
+        if (r.favoriteCount > 0) facts.add("☆ " + fmtCount(r.favoriteCount));
+        if (r.commentCount > 0) facts.add("💬 " + fmtCount(r.commentCount));
+        if (r.forwardCount > 0) facts.add("↗ " + fmtCount(r.forwardCount));
+        if (r.coinCount > 0) facts.add("◉ " + fmtCount(r.coinCount));
+        if (r.danmakuCount > 0) facts.add("弹 " + fmtCount(r.danmakuCount));
         if (r.isDash()) facts.add(r.bvid);
         videoMeta.setText(joinDot(facts));
 
@@ -1927,5 +1935,15 @@ public class MainActivity extends Activity {
         long h = sec / 3600, m = (sec % 3600) / 60, s = sec % 60;
         return h > 0 ? String.format(Locale.US, "%d:%02d:%02d", h, m, s)
                 : String.format(Locale.US, "%d:%02d", m, s);
+    }
+
+    /** 数字缩写：314033 → 31.4万，<1万原样。 */
+    private static String fmtCount(long n) {
+        if (n < 10000) return String.valueOf(n);
+        if (n < 100000000) {
+            double w = n / 10000.0;
+            return (w >= 100 ? String.valueOf((int) w) : String.format(Locale.US, "%.1f", w)) + "万";
+        }
+        return String.format(Locale.US, "%.1f", n / 100000000.0) + "亿";
     }
 }

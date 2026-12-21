@@ -3,7 +3,16 @@
 > 手机端「视频解析」App：多平台聚合解析 + 原生播放器 + 下载。零依赖、无 Gradle、手写 View。
 > 旧版长篇历史见 git（bili-android 已建仓，首次提交即 v2.8.7 全量）与 CHANGELOG.txt。
 
-## ✅ 已发版 v3.3.5（2026-12-21 晚）—— 当前最新
+## ⚠️ 本地未发布 v3.3.6（2026-12-21 晚）—— 单视频统计
+
+> - **新功能**：单视频解析结果参数行显示播放▶/点赞♥/收藏☆/评论💬/分享↗/投币◉/弹幕（有就显示、万/亿缩写）。
+> - **适配**：B站官方(stat 全字段)、BugPk 全系(多候选字段名容错)、快手本地(单作品页)、X(favorite=赞/bookmark=藏/views.count=播)、Tikwm(play/digg/collect)、微博(numbers)。第三方接口字段拿不到就显示 0，不影响主解析。
+> - **内核升 v12**：这次改了解析层（Provider/KuaishouApi/Parsed），**必须重建内核**（不像主页功能只走壳）。core-v12.dex 66696 字节 sha256 `8ec609aea98e3894…`，内置内核也同步 v12（build.sh 读 core-version.txt=12）。
+> - 改动文件：Provider.java（fillStats/fillXStats/numAny/pick + 各 Provider 调用）、KuaishouApi.java（build 填统计）、Parsed.java（新增 3 字段）、MainActivity.java（fmtCount + facts 行）、AndroidManifest.xml、core-version.txt、test/TestStats.java（22 断言）。
+> - APK：v3.3.6/code36，内置内核 v12；测试 8 组全绿（TestStats 22 断言）。
+> - **待发版**：`publish-update.mjs` + 推送。注意脚本会因网络抖动把「创建 Release 422」误判失败（见下方 v3.3.5 踩坑），重跑一次即可。
+
+## ✅ 已发版 v3.3.5（2026-12-21 晚）
 
 > - **发版状态**：GitHub Release `v3.3.5` 资产 `BiliParser-v35.apk`（185989 字节，sha256 `23c6ec4dc2e0dc79…`），`update.json` 匿名回读 v35/3.3.5/带签名/sha256 一致；内核 `core-v11.dex`（59584 字节，sha256 `2c034454c5307407…`）+ 签名 `core.json` 已上线（contents API 回读 v11 一致）。
 > - 源码已推送 main（commit `ae9df88` 功能 + `0b35814` 发布 + `0823c3b`/`8877b6f` 内核清单），工作树 clean。

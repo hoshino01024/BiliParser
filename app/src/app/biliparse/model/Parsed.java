@@ -45,11 +45,18 @@ public final class Parsed {
     public String photoId = "";
     /** 快手主页作品：原始 photoType（VIDEO / SINGLE_PICTURE / ATLAS…），角标据此判断类型。 */
     public String photoType = "";
-    /** 作品统计：播放 / 点赞 / 评论 / 转发（快手主页 feed）。 */
+    /**
+     * 作品统计（尽力而为：各平台字段有就填，没有就 0）。
+     * viewCount 播放 / likeCount 点赞 / commentCount 评论 / forwardCount 转发分享 /
+     * favoriteCount 收藏 / coinCount B站投币 / danmakuCount B站弹幕。
+     */
     public long viewCount = 0;
     public long likeCount = 0;
     public long commentCount = 0;
     public long forwardCount = 0;
+    public long favoriteCount = 0;
+    public long coinCount = 0;
+    public long danmakuCount = 0;
 
     public boolean isDash() {
         return dash != null;

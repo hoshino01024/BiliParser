@@ -423,6 +423,73 @@ public abstract class Provider {
         }
     }
 
+    /** X/Twitter 语义映射：favorite=点赞、retweet=转发、bookmark=收藏、views.count=播放。 */
+    static void fillXStats(Parsed p, JSONObject o) {
+        if (o == null) return;
+        p.likeCount = pick(p.likeCount, numAny(o, "favorite_count", "favoriteCount", "likes"));
+        p.forwardCount = pick(p.forwardCount, numAny(o, "retweet_count", "retweetCount", "shares"));
+        p.commentCount = pick(p.commentCount, numAny(o, "reply_count", "replyCount", "comments"));
+        p.favoriteCount = pick(p.favoriteCount, numAny(o, "bookmark_count", "bookmarkCount"));
+        JSONObject views = o.optJSONObject("views");
+        if (views != null) p.viewCount = pick(p.viewCount, num(views, "count"));
+    }
+
+    /** 依次尝试多个候选字段名，取第一个非零值（各平台/接口字段命名不一，容错用）。 */
+    static long numAny(JSONObject o, String... keys) {
+        if (o == null) return 0;
+        for (String k : keys) {
+            long v = num(o, k);
+            if (v != 0) return v;
+        }
+        return 0;
+    }
+
+    /**
+     * 从「扁平结构」里尽力提取通用统计（播放/点赞/评论/转发/收藏）。
+     * 各平台字段名不同，这里把常见候选都列上；没有的字段保持 0。
+     */
+    /** 只写非零值：用于多次 fillStats 叠加（先具体层、后兜底层，不被 0 覆盖）。 */
+    private static long pick(long current, long candidate) {
+        return candidate > 0 ? candidate : current;
+    }
+
+    static void fillStats(Parsed p, JSONObject o) {
+        if (o == null) return;
+        // 全部用局部变量，无共享状态（解析在线程池并发跑，不能用静态槽）
+        long view = pick(p.viewCount, numAny(o, "view", "view_count", "viewCount", "play_count", "playCount",
+                "views", "play", "viewsCount", "read_count", "browse_count"));
+        long like = pick(p.likeCount, numAny(o, "like", "like_count", "likeCount", "digg_count", "diggCount",
+                "favorite_count", "favourite_count", "likes", "loved_count", "upvote_count"));
+        long comment = pick(p.commentCount, numAny(o, "comment", "comment_count", "commentCount", "reply", "reply_count",
+                "replyCount", "comments"));
+        long fwd = pick(p.forwardCount, numAny(o, "share", "share_count", "shareCount", "forward", "forward_count",
+                "retweet_count", "retweetCount", "shares"));
+        long fav = pick(p.favoriteCount, numAny(o, "favorite", "favorite_count", "favoriteCount", "favourite_count",
+                "collect", "collect_count", "collectCount", "bookmark_count", "bookmarkCount"));
+        long coin = p.coinCount, danmaku = p.danmakuCount;
+        // 嵌套对象：X syndication 的 views.count / B站 stat
+        JSONObject stat = o.optJSONObject("stat");
+        if (stat != null) {
+            view = pick(view, num(stat, "view"));
+            like = pick(like, num(stat, "like"));
+            comment = pick(comment, num(stat, "reply"));
+            fav = pick(fav, num(stat, "favorite"));
+            coin = pick(coin, num(stat, "coin"));
+            danmaku = pick(danmaku, num(stat, "danmaku"));
+            fwd = pick(fwd, num(stat, "share"));
+        }
+        JSONObject views = o.optJSONObject("views");
+        if (views != null) view = pick(view, num(views, "count"));
+
+        p.viewCount = view;
+        p.likeCount = like;
+        p.commentCount = comment;
+        p.forwardCount = fwd;
+        p.favoriteCount = fav;
+        p.coinCount = coin;
+        p.danmakuCount = danmaku;
+    }
+
     static List<String> strings(JSONArray a) {
         List<String> out = new ArrayList<>();
         if (a == null) return out;
@@ -589,6 +656,7 @@ public abstract class Provider {
             p.author = owner == null ? "" : Net.s(owner, "name");
             p.cover = https(Net.s(view, "pic"));
             p.durationMs = view.optLong("duration", 0) * 1000;
+            fillStats(p, view); // B站 stat：view/like/favorite/reply/coin/share/danmaku
             return p;
         }
 
@@ -659,6 +727,7 @@ public abstract class Provider {
             if (p.durationMs == 0) p.durationMs = (long) (d.optDouble("duration", 0) * 1000);
             p.width = (int) num(d, "width");
             p.height = (int) num(d, "height");
+            fillStats(p, d);
             return p;
         }
 
@@ -701,6 +770,8 @@ public abstract class Provider {
                 p.images = imgs;
             }
             if (p.fileUrl.isEmpty() && p.images.isEmpty()) throw new Exception("没拿到播放地址");
+            fillStats(p, item);
+            fillStats(p, d); // item 没有时退回 data 层
             return p;
         }
 
@@ -762,6 +833,7 @@ public abstract class Provider {
                 p.images = imgs;
             }
             if (p.fileUrl.isEmpty() && p.images.isEmpty()) throw new Exception("没拿到播放地址");
+            fillStats(p, d);
             return p;
         }
 
@@ -807,6 +879,7 @@ public abstract class Provider {
             } else if (p.fileUrl.isEmpty()) {
                 throw new Exception("没拿到图片或播放地址");
             }
+            fillStats(p, d);
             return p;
         }
 
@@ -849,6 +922,10 @@ public abstract class Provider {
             }
             if (p.fileUrl.isEmpty()) throw new Exception("没拿到播放地址");
             p.durationMs = num(d, "duration"); // 微博接口是毫秒
+            fillStats(p, d);
+            // 微博常把统计放在 numbers 对象里
+            JSONObject numbers = d.optJSONObject("numbers");
+            if (numbers != null) fillStats(p, numbers);
             return p;
         }
 
@@ -951,6 +1028,9 @@ public abstract class Provider {
                 p.images = imgs;
                 p.mixed = true;
             }
+            // X：favorite_count=点赞，retweet_count=转发，reply_count=评论，
+            // bookmark_count=收藏，views.count=播放，quote_count 忽略
+            fillXStats(p, j);
             return p;
         }
 
@@ -1170,6 +1250,10 @@ public abstract class Provider {
                 parseFxMedia(tweet, p);
             }
             if (p.fileUrl.isEmpty() && p.images.isEmpty()) throw new Exception("这条推文没有可下载的媒体");
+            // vx 扁平结构 / fx 的 tweet 嵌套结构都试一遍
+            fillXStats(p, j);
+            JSONObject tweetObj = j.optJSONObject("tweet");
+            if (tweetObj != null) fillXStats(p, tweetObj);
             return p;
         }
 
@@ -1233,6 +1317,7 @@ public abstract class Provider {
             p.durationMs = num(d, "duration") * 1000;
             p.width = (int) num(d, "width");
             p.height = (int) num(d, "height");
+            fillStats(p, d); // play_count/digg_count/comment_count/share_count/collect_count
             return p;
         }
 
