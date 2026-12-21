@@ -1,9 +1,9 @@
 {
-  "coreVersion": 10,
+  "coreVersion": 11,
   "apiLevel": 1,
-  "url": "https://raw.githubusercontent.com/hoshino01024/BiliParser/main/core-v10.dex",
-  "size": 59136,
-  "sha256": "0d75eda383ac1e2a1af3c54dfb19b33e76fec39f4a3683eee10b17d9c060306a",
+  "url": "https://raw.githubusercontent.com/hoshino01024/BiliParser/main/core-v11.dex",
+  "size": 59584,
+  "sha256": "2c034454c53074070dbcbf44a70c152b13ae3ea6826ae309d74a3c903056e76e",
   "changelog": "内核 v6：X/推特的 animated_gif 取流加固（mp4 变体宽松匹配、HLS 兜底），配合 App 2.8.4 的循环播放。\n内核 v7：解析层首版热更内核（未公开发布，仅内置于 App 2.8.7）。\n内核 v8：JSON null 取值统一（不再把 null 当字符串，污染 wbi 签名键与 buvid3 Cookie）；5xx 退避重试、4xx 立即失败；接口先单试最快再并发竞速，总预算 45 秒；失败接口写回惩罚值沉底；B 站短链重试与跳转次数收敛。配合 App 2.9.0。\n内核 v9：X/推特混合媒体（一条推文既有视频又有图片）不再丢图 —— 图片收进临时列表后只在「没有视频」时才写进结果，有视频就永远丢掉；现在两边都保留。另：视频直链改从 formats 里挑码率最高的 mp4（原来只取顶层 url 的低码率档）。配合 App 3.1.1。",
-  "sig": "mV75UEXvrN8Tr5buwk6N94l8YpuByvYENNWE6xyMIp3X036r6GpHN3Wzwabmo/20GzqzSWrgrNAhf08ytj6i8bHAij8WyyMlTRNqpFlhyw9C2x90k7d+a2HWKhvO4xslUMuixx91Vdo72eDBzRXPbTV/IhQm6/cn7yuctS/1teRlkaY9aUUae0l+YGxpPCtILwBfLYZRsuymOtTQ37IZ27Z4strCEg9vuBxW+3tzBvYwqbVeMN2aiVCVuDs/1/nRKkcuj9jNOKRXbjLdjEATJFFKXbrdnHQlH1cTdv7rRdgDH5DPQuV0xKiAK11IRLhVkcw8AmxgUJGh5ujXEain9A=="
+  "sig": "avL4Q7JdX439fI3MyQEpbimpcFSJKSX0x2X8ZKLXaJrT3qol4d+kAKKRKHlG9UnFN6uOCQ3pkpKVhRLJ89s++y8gYVZxao99iLFkQIEURVf11AuWiQ03yGa+ZtM5BF+iUQimEIdqWG8TnT9BmeiGSiHqnzxoyq+ymlwYqdPnNCRzFF46amHD7XyJZ4qLkCeoK4NpT2mLgKwb5VYjDr54s7tiGoG7JZ/hY4dxaUIAEA8f0+qdsJBeaoqNNoBHLcp3dEmu/vlwZPu2GREPCxYin36/zsrQpOcil6nPeRBovvHO/Zbj4wvuvpvOfcJeCCe9csqlUN8xdj07eyxsesSv5A=="
 }
