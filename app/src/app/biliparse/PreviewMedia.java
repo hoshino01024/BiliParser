@@ -120,6 +120,28 @@ public final class PreviewMedia {
         return o;
     }
 
+    /**
+     * 把一个解析结果转成预览媒体（统一入口：主页列表页和主界面共用）。
+     * B 站 DASH 只传 bvid/cid，直链由预览页播放时现取；其余直链已经在手。
+     *
+     * @param srcUrl 原始分享链接，下载时用它重新解析拿新直链（快手图集用不到，但保留语义）
+     */
+    public static PreviewMedia fromParsed(app.biliparse.model.Parsed p, String title, String srcUrl) {
+        app.biliparse.model.Parsed r = p;
+        java.util.List<String> imgs = new java.util.ArrayList<>();
+        if (r.images != null) {
+            for (String s : r.images) if (s != null && !s.isEmpty()) imgs.add(s);
+        }
+        Video video = null;
+        if (r.fileUrl != null && !r.fileUrl.isEmpty()) {
+            video = new Video(r.fileUrl, r.cover, "".equals(r.audioUrl) ? "" : r.audioUrl,
+                    title, "gif".equals(r.kind), "", 0, 0);
+        } else if (r.isDash()) {
+            video = new Video("", r.cover, "", title, false, r.bvid, r.cid, 0);
+        }
+        return new PreviewMedia(video, imgs, title, srcUrl == null ? "" : srcUrl);
+    }
+
     /** 从 JSON 还原。 */
     public static PreviewMedia fromJson(String json) {
         if (json == null || json.isEmpty()) return new PreviewMedia(null, new ArrayList<String>(), "");

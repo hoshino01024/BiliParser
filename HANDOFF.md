@@ -3,7 +3,35 @@
 > 手机端「视频解析」App：多平台聚合解析 + 原生播放器 + 下载。零依赖、无 Gradle、手写 View。
 > 旧版长篇历史见 git（bili-android 已建仓，首次提交即 v2.8.7 全量）与 CHANGELOG.txt。
 
-## 一句话现状
+## ⚠️ 本地未发布版本（2026-12-21 晚，v3.3.5 / code 35）
+
+> v3.3.5 在 v3.3.4 基础上按用户第二轮真机反馈补：
+> 1. **主页入历史**：`openProfile` 里把主页链接记入 History（和单作品一样 url 去重、12 条上限），点历史条目走 `startParse` → 自动探测主页 → 跳回主页页。
+> 2. **视频角标**：主页 feed 里视频作品 `mainMvUrls` 常为空，改用 `photoType` 判别（含 VIDEO → 视频）；`Parsed` 新增 `photoType`。点开重解析拿到真实类型后**回填角标**（`adapter.notifyDataSetChanged`），即使粗判错也能矫正。
+> 3. **统计显示**：主页头部加粉丝/获赞/关注（`ownerCount.fan/like/follow`）+ 作品总数（`ownerCount.photo`，实测该号 420 个作品但分享页只给 15 条）；网格每格底部显示播放/点赞（`viewCount/likeCount`）。`Parsed` 新增 `viewCount/likeCount/commentCount/forwardCount`，`ProfileResult` 新增 `fans/totalLikes/following/workCount`。
+> - **关键实测**：`ownerCount` = {fan:314033, photo:420, follow:26, like:0, collect:0}；feed 统计 = viewCount/likeCount/commentCount/forwardCount；图集号 photoType 全是 SINGLE_PICTURE（视频号应为 VIDEO 类，未抓到样本验证，靠重解析回填兜底）。
+> - APK：v3.3.5/code35，sha256 `23c6ec4dc2e0dc79…`，签名不变可覆盖装；`update.json` 本地已生成未发布。测试 7 组全绿（TestProfileParse **211 断言**）。
+> - **✅ 真实视频号验证（用户给的 `v.kuaishou.com/KNNVSrkx` = jojo玩转龙虾主页）**：15 条全 `photoType=VIDEO`、`mainMvUrls` 全空 —— 正是「视频被判成图集」的根因。v3.3.5 的 `photoType` 判别把 15/15 全判成视频，测试通过（fixture 存入 `test/fixture-video-profile.json`）。该号 ownerCount={fan:1553, photo:44, follow:1}，feed 统计 view/like 齐全。
+> - 两个真实 fixture 已入库：`test/fixture-album-profile.json`（羊村懒大王，图集号）、`test/fixture-video-profile.json`（jojo玩转龙虾，视频号）。
+> - **待真机验证**：主页入历史、头部统计行、作品播放/点赞角标、视频角标现在应直接显示「视频」（photoType 判别，无需点开）。
+
+## ⚠️ 本地未发布版本（v3.3.4 / code 34，历史）
+
+> 这是**刚在本地构建、尚未发版/推送**的版本，别和下面已发布的 v3.3.2 混淆。
+> - **新功能**：快手**主页分享链本地批量解析** —— `v.kuaishou.com/xxx` 分享链接（落点 `/fw/user/<id>`）的 INIT_STATE 里内嵌 `feeds` 作品列表（键名被混淆，按结构递归找）。纯本地解析，不依赖第三方接口。
+> - **v3.3.4 三处修复（用户真机反馈）**：
+>   1. **视频被当成图集**：主页 feed 字段不全，视频/图集判断不准。改为**点开作品时用 photoId 重新解析单作品页**（`KuaishouApi.parse` + `workUrl`，已实测 `c.kuaishou.com/fw/photo/<photoId>` 能拿到完整字段），拿准确的类型/地址再进预览页；`Parsed` 新增 `photoId` 字段。
+>   2. **主页展示**：`ProfileActivity` 加作者资料头部（头像 `headurls`、昵称 `user_name`、简介 `user_text`、作品数），`fillAuthor` 用 feeds 里的 `userEid`/`userId` 匹配主人，避免把「推荐用户」当主页主人。
+>   3. **加载更多**：实测 graphql 分页要 captcha（`result=400002`），本地拿不到；`更多`按钮改为明确提示「只公开最近作品，更多需登录，可浏览器打开」。主页分享链首屏 15 条、`pcursor=no_more`（这个号确实只有 15 条，不是分页截断）。
+> - 改动文件：`KuaishouApi.java`（`parseProfile`/`ProfileResult`/`findFeeds`/`fromFeed`/`fillAuthor`/`workUrl`）、`ProfileActivity.java`（主页页：头部+网格+点开重解析）、`PreviewMedia.java`（`fromParsed`）、`Parsed.java`（`photoId`）、`MainActivity.java`（快手链接先探测主页）、`AndroidManifest.xml`、`test/TestProfileParse.java`（真实 fixture，97 断言）。
+> - **关键实测**：主页分享链本地拉作品；`www.kuaishou.com/profile/<id>` 跳首页无数据；`c.kuaishou.com/fw/photo/<photoId>` 能重解析单作品；BugPk 无主页接口。抖音主页仍要 a_bogus，未做。
+> - **本地解析默认优先**：快手本地解析在 `Provider.orderCandidates` 早已强制排第一（人工指定模式除外）；本次没改这条，只新增主页分支。
+> - **内核没动**（仍 v11）：新功能走壳里的 `KuaishouApi.parseProfile`，不经热更内核，所以无需重建 core.dex。
+> - APK：`/sdcard/Download/DSH-Go/BiliParser.apk` v3.3.4/code34，sha256 `a013f564b1ede0be…`，签名不变可覆盖装；`update.json` 本地已生成但**未发布到 GitHub**。
+> - 测试：7 组离线单测全绿（含新 `TestProfileParse` 97 断言）。
+> - **待用户真机验证**：装 v3.3.4 → 解析 `https://v.kuaishou.com/KSuR3nJa` → 应看到作者头部（羊村懒大王/简介/作品数）+ 15 个作品网格 → 点视频作品应正确按视频播放（不再误判图集）。确认后再决定是否发版+推送。
+
+## 一句话现状（已发布 v3.3.2）
 
 - **APK**：`/sdcard/Download/DSH-Go/BiliParser.apk`，**v3.3.2 / versionCode 32**，内置内核 v11，约 174KB。签名不变，覆盖安装。**含 v3.0.0 ~ v3.3.2 全部改动。**
 - **✅ 发版状态（2026-12-21 晚）**：v3.3.2 **已发版并核对线上** —— GitHub Release `v3.3.2` 资产 `BiliParser-v32.apk`（177797 字节，sha256 `cc5cc73ea779768f…`），`update.json` 匿名回读 v32/3.3.2/带签名；热更内核 `core-v11.dex`（59584 字节，sha256 `2c034454c5307407…`）+ 签名 `core.json` 已上线回读通过。本地源码已推送 main 并合并远端发布提交。

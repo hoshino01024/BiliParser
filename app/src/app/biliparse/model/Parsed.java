@@ -41,6 +41,16 @@ public final class Parsed {
     /** 由哪个内核解析出来的版本号（0 = 内置） */
     public int coreVersion = 0;
 
+    /** 快手主页作品：作品的 photoId，点开时用它重新解析拿准确地址（主页 feed 字段不全）。 */
+    public String photoId = "";
+    /** 快手主页作品：原始 photoType（VIDEO / SINGLE_PICTURE / ATLAS…），角标据此判断类型。 */
+    public String photoType = "";
+    /** 作品统计：播放 / 点赞 / 评论 / 转发（快手主页 feed）。 */
+    public long viewCount = 0;
+    public long likeCount = 0;
+    public long commentCount = 0;
+    public long forwardCount = 0;
+
     public boolean isDash() {
         return dash != null;
     }

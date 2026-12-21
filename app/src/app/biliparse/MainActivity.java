@@ -1125,6 +1125,21 @@ public class MainActivity extends Activity {
         final int gen = ++parseGen;
         parseFuture = pool.submit(() -> {
             try {
+                // 快手分享链：先本地探测是不是「主页」（INIT_STATE 里有 feeds 列表）。
+                // 是就跳主页批量页；不是（单作品）就继续走原来的单作品解析。
+                if (Platforms.KUAISHOU.equals(Platforms.detect(text))) {
+                    try {
+                        final KuaishouApi.ProfileResult profile = KuaishouApi.parseProfile(text);
+                        main.post(() -> {
+                            if (isFinishing() || isDestroyed()) return;
+                            if (gen != parseGen) return;
+                            openProfile(text, profile);
+                        });
+                        return;
+                    } catch (Exception notProfile) {
+                        // 单作品链接：parseProfile 会抛「没有作品列表」，落回正常解析
+                    }
+                }
                 final Parsed r = Engine.parseAuto(text, prefs);
                 main.post(() -> {
                 if (isFinishing() || isDestroyed()) return;
@@ -1712,6 +1727,34 @@ public class MainActivity extends Activity {
             startActivity(it);
         } catch (Exception e) {
             say("打不开图集：" + (e.getMessage() == null ? e.toString() : e.getMessage()));
+        }
+    }
+
+    /** 打开快手主页作品列表页；已解析结果走静态传递，避免重复请求。 */
+    private void openProfile(String link, KuaishouApi.ProfileResult result) {
+        ProfileActivity.pending = result;
+        // 主页也记一条历史（和单作品一样，url 去重、最多 12 条），失败不影响跳转
+        try {
+            History.Item h = new History.Item();
+            h.url = link;
+            h.title = result.title;
+            h.platform = Platforms.KUAISHOU;
+            h.cover = result.cover;
+            h.at = System.currentTimeMillis();
+            Prefs prefs = new Prefs(this);
+            prefs.setHistoryJson(History.add(prefs.historyJson(), h, 12));
+        } catch (Throwable ignored) {
+        }
+        Intent it = new Intent(this, ProfileActivity.class);
+        it.putExtra(ProfileActivity.EXTRA_LINK, link);
+        try {
+            startActivity(it);
+        } finally {
+            busy = false;
+            showSkeleton(false);
+            if (homeBox != null) homeBox.setVisibility(View.VISIBLE);
+            setButtonsEnabled(true);
+            lockUi(false);
         }
     }
 

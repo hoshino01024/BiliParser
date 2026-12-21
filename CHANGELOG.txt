@@ -1,3 +1,26 @@
+v3.3.5 验证补充：用真实视频号主页（jojo玩转龙虾，v.kuaishou.com/KNNVSrkx）验证 —— 15 条作品全部 photoType=VIDEO 且 mainMvUrls 为空，正是「视频误判成图集」根因；photoType 判别 15/15 全判成视频。两个真实 fixture（图集号+视频号）入库，TestProfileParse 扩到 211 断言全绿。
+
+v3.3.5：主页历史 + 统计数据 + 视频角标（未发布，本地构建）
+· 新增：主页解析记入解析历史（url 去重/12 条上限），点历史能跳回主页页
+· 新增：主页头部显示粉丝/获赞/关注/作品总数（ownerCount.fan/like/follow/photo）
+· 新增：作品网格每格显示播放/点赞（viewCount/likeCount），Parsed 新增四项统计字段
+· 修复：视频作品角标误判成图集 —— 主页 feed 的 mainMvUrls 常为空，改用 photoType 判别；点开重解析拿到真实类型后回填角标
+· 测试：TestProfileParse 扩到 146 断言（含 ownerCount 统计、feed 统计、photoType=VIDEO 判别），全套 7 组全绿
+
+v3.3.4：快手主页批量解析三处修复（未发布，本地构建）
+· 修复：主页作品视频被当成图集 —— 点开时用 photoId 重新解析单作品页（主页 feed 字段不全），拿准确的视频/图集类型再进预览页；Parsed 新增 photoId 字段
+· 新增：主页展示头部 —— 头像/昵称/简介/作品数；用 feeds 里的 userEid 匹配主页主人，避免把推荐用户当主人
+· 新增：加载更多按钮 —— 实测 graphql 分页要 captcha 本地拿不到，明确提示只公开最近作品、更多需浏览器打开
+· 测试：TestProfileParse 扩到 97 断言（含作者信息/photoId），全套 7 组全绿
+
+v3.3.3：快手主页本地批量解析（未发布，本地构建）
+· 新增：快手主页分享链（v.kuaishou.com/xxx，落点 /fw/user/）本地批量解析 —— INIT_STATE 内嵌 feeds 作品列表，纯本地不依赖第三方接口
+· 新增：主页作品网格页 ProfileActivity，点开进统一预览页（复用单作品预览/播放/下载链路）
+· 新增：KuaishouApi.parseProfile + findFeeds（键名混淆按结构递归识别）+ fromFeed（视频/图集/单图+背景音乐）
+· 新增：PreviewMedia.fromParsed 统一转换入口；MainActivity 对快手链接先探测主页，命中跳主页页
+· 实测：主页分享链本地拉到 15 条作品；www.kuaishou.com/profile/<id> 跳首页无数据（走不通）；BugPk 无主页接口
+· 测试：新增 TestProfileParse（真实 fixture，78 断言），全套 7 组全绿
+
 v3.3.2：下载模式可选 + 首页界面清理
 · 新增：设置里「下载模式（B站视频）」两选一 —— 稳定优先（渐进式 MP4，不重封装，播放最流畅，清晰度通常 ≤720P）/ 高清优先（DASH 取流后重编码成 Baseline 去掉 B 帧，1080P 也不卡，但更慢更耗电）
 · 新增：稳定模式拿不到渐进式地址时自动回退 DASH；高清模式设备不支持重编码时自动回退普通合并，保证能下载
