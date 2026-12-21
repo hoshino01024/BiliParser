@@ -1,22 +1,22 @@
-# BiliParser 项目交接（更新于 2026-12-21）
+# BiliParser 项目交接（更新于 2026-12-21 晚）
 
 > 手机端「视频解析」App：多平台聚合解析 + 原生播放器 + 下载。零依赖、无 Gradle、手写 View。
 > 旧版长篇历史见 git（bili-android 已建仓，首次提交即 v2.8.7 全量）与 CHANGELOG.txt。
 
 ## 一句话现状
 
-- **APK**：`/sdcard/Download/DSH-Go/BiliParser.apk`，**v3.3.1 / versionCode 31**，内置内核 v10，约 170KB。签名不变，覆盖安装。**含 v3.0.0 ~ v3.3.1 + 四路审查补丁（commit `3b0c79b` / 原 `2b253a5`）。**
-- **✅ 发版状态（2026-12-21）**：v3.3.1 **已发版并核对线上** —— GitHub Release `v3.3.1` 资产 `BiliParser-v31.apk`（173701 字节，sha256 `64975e16a9390228…`），`update.json` 匿名回读 v31/3.3.1/带签名；热更内核 `core-v10.dex`（59136 字节，sha256 `0d75eda383ac1e2a…`）+ 签名 `core.json` 已上线回读通过。本地源码提交已 rebase 远端发布提交后推送 main（远端另有 3 个发布脚本自动提交：release/core dex/core manifest）。发布脚本自测 3 场景全过。
-- **⚠️ 待办**：**真机验证还没做** —— 手机操控开关在 dsh-go 设置里处于关闭状态，无法在本会话里安装 APK 并跑关键场景。用户需在「设置 → 手机操控」打开并重启引擎后再验证；或用户自己装包验证。重点场景见下方「遗留事项 1」。
+- **APK**：`/sdcard/Download/DSH-Go/BiliParser.apk`，**v3.3.2 / versionCode 32**，内置内核 v11，约 174KB。签名不变，覆盖安装。**含 v3.0.0 ~ v3.3.2 全部改动。**
+- **✅ 发版状态（2026-12-21 晚）**：v3.3.2 **已发版并核对线上** —— GitHub Release `v3.3.2` 资产 `BiliParser-v32.apk`（177797 字节，sha256 `cc5cc73ea779768f…`），`update.json` 匿名回读 v32/3.3.2/带签名；热更内核 `core-v11.dex`（59584 字节，sha256 `2c034454c5307407…`）+ 签名 `core.json` 已上线回读通过。本地源码已推送 main 并合并远端发布提交。
+- **⚠️ 待办**：**真机验证仍未完整做** —— 手机操控开关在 dsh-go 设置里处于关闭状态。用户自测反馈：B站 DASH 下载播放卡顿（已尝试两种修法并做成可选下载模式），以及首页底部那坨无样式下载记录（已删，统一走记录页）。这些改动发版了但**没确认最终效果**，下次会话优先问用户：新版本里两个下载模式是否流畅、首页是否干净。
 - **统一预览页**：图片和视频在同一个列表里左右滑动看完（`MediaPreviewActivity` + 手写 `PagerView`）。
   混合媒体的主按钮是「预览全部」，纯图集是「预览 N 张图」。
-- **热更内核**：`core-v10.dex`（58KB）+ 已签名的 `core.json` 已发布（线上校验通过；内核 dex 含 `parseFxMedia`/`pickVideo` 混合媒体修复 + 本轮 Provider 竞速惩罚修复）。**注意：内核带一份 Provider 副本会覆盖壳里的解析层实现 —— 改解析层必须同时重建内核（`build-core.sh`）并提 core-version.txt，否则修复不生效。**
+- **热更内核**：`core-v11.dex`（59KB）+ 已签名的 `core.json` 已发布（线上校验通过）。v3.3.2 又改了 `BiliApi`（新增 `getPlayUrlProgressive`），内核已同步重建到 v11。**注意：内核带一份 Provider/BiliApi 副本会覆盖壳里的解析层实现 —— 改解析层必须同时重建内核（`build-core.sh`）并提 core-version.txt，否则修复不生效。**
 - **源码**：`/root/workspace/bili-android`（main 分支，工作树 clean）；网页版 `/root/workspace/bili-parser`（已推送，2 个提交上线）。
 - **入库范围**：源码 + `tools/`（build.sh 等构建脚本）+ `test/`（离线单测）+ 本文档都在仓库里；
   `/root/android/` 下的对应文件是**符号链接**指向仓库（旧路径命令照常可用）。
   密钥与口令（`.keystore` / `.keystore-pass` / `release-signing.key`）留在 /root/android 且已 gitignore，**绝不入库**。
 - **历史记录**：`/sdcard/Download/DSH-Go/HANDOFF.md` 是 v2.8.1 时期的历史交接稿（含快手动图调研等细节），与本文不是同一份，别搞混。
-- **状态**：八轮审计覆盖全部 28 个源文件（29 减去已删的 DouyinApi）。第 6 轮「性能/内存/线程」11 条、安全审计的更新链签名漏洞、构建/发布链审计的可复现性与回滚问题、第八轮四路审查 30+ 问题均已修复并重建产物；离线单测 16 组约 299 断言全绿。**代码侧已到头，仍未跑过真机**，等用户装一遍验证。
+- **状态**：八轮审计覆盖全部 28 个源文件（29 减去已删的 DouyinApi）。离线单测 16 组约 315 断言全绿（含新增时间戳映射 16 断言）。**B站 播放卡顿的最终效果没真机确认**——用户说「算了就这样吧」，两个下载模式发版了但没复测，下次会话务必先问。
 
 ## 环境（Android 手机上的 proot Ubuntu 24.04）
 
