@@ -3,7 +3,12 @@
 > 手机端「视频解析」App：多平台聚合解析 + 原生播放器 + 下载。零依赖、无 Gradle、手写 View。
 > 旧版长篇历史见 git（bili-android 已建仓，首次提交即 v2.8.7 全量）与 CHANGELOG.txt。
 
-## ⚠️ 本地未发布 v3.3.6（2026-12-21 晚）—— 单视频统计
+## ✅ 已发版 v3.3.6（2026-12-21 晚）—— 当前最新
+
+> - **发版核对**：Release `v3.3.6` 资产 `BiliParser-v36.apk`（185989 字节，sha256 `a43b6c688aba86cc…`）；线上 update.json v36/3.3.6/带签名/sha256 一致；内核 core-v12.dex（66696 字节，sha256 `8ec609aea98e3894…`）+ 签名 core.json 线上回读 v12 一致。源码已推 main（commit `1bb3e4d` 功能 + `831f813` 发布 + `7fcb933`/`ec27ab7` 内核），工作树 clean。
+> - 本次 `publish-update.mjs` 一次成功（无上次的 422 误判）。8 组离线单测全绿（含 TestStats 22 断言）。
+
+## ⚠️ 历史记录（v3.3.6 发版前，本地构建态）—— 单视频统计
 
 > - **新功能**：单视频解析结果参数行显示播放▶/点赞♥/收藏☆/评论💬/分享↗/投币◉/弹幕（有就显示、万/亿缩写）。
 > - **适配**：B站官方(stat 全字段)、BugPk 全系(多候选字段名容错)、快手本地(单作品页)、X(favorite=赞/bookmark=藏/views.count=播)、Tikwm(play/digg/collect)、微博(numbers)。第三方接口字段拿不到就显示 0，不影响主解析。
