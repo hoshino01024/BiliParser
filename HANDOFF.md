@@ -5,7 +5,8 @@
 
 ## 一句话现状
 
-- **APK**：`/sdcard/Download/DSH-Go/BiliParser.apk`，**v3.3.0 / versionCode 30**，内置内核 v9，约 166KB。签名不变，覆盖安装。**含 v3.0.0 + v3.1.1 + v3.2.0 + v3.3.0 全部修复。**
+- **APK**：`/sdcard/Download/DSH-Go/BiliParser.apk`，**v3.3.0 / versionCode 30**，内置内核 v9，约 170KB。签名不变，覆盖安装。**含 v3.0.0 ~ v3.3.0 + 最新审查补丁（未提交版本号变更，功能已入库 commit 2b253a5）。**
+- **⚠️ 当前状态**：最新一轮修复（commit `2b253a5`）**已构建、已提交，但还没发版** —— 线上还是 v3.3.0 code 30，本地 APK 是 code 30 的新包。下次会话要发版需：升 versionCode→build.sh→build-core.sh（若解析层变了）→publish-update.mjs。
 - **统一预览页**：图片和视频在同一个列表里左右滑动看完（`MediaPreviewActivity` + 手写 `PagerView`）。
   混合媒体的主按钮是「预览全部」，纯图集是「预览 N 张图」。
 - **热更内核**：`core-v9.dex`（58KB）+ 已签名的 `core.json` **已发布**（线上校验通过；内核 dex 确认含 `parseFxMedia`/`pickVideo` 混合媒体修复）。**注意：内核带一份 Provider 副本会覆盖壳里的解析层实现 —— 改解析层必须同时重建内核（`build-core.sh`）并提 core-version.txt，否则修复不生效。**
@@ -110,6 +111,11 @@ Engine        ：统一入口，热更内核优先、异常回落内置；hot �
    - **发布踩坑**：网络抖动时 `publish-update.mjs` 的「切指针前验资产」那步会失败 → 线上停在旧版
      （安全，但用户收不到更新）。补了 `finish-publish.mjs`：APK 已上传且人工核对过 sha256 时用它切指针，
      脚本自带安全闸（切之前仍会重新下载远端资产核对 sha256）+ 回读失败自动回滚。
+   - **v3.3.0 补丁（commit 2b253a5）**：四路子代理并行审查（UI交互/下载通知/解析更新/资源生命周期）
+     又抓出 30+ 真问题并全修，其中 P0 是「B站 DASH 下载从未成功过」（DownloadService 自己那份 pickStream
+     只收 .mp4，DASH 直链是 .m4s；改成复用 Engine.pickStream）。
+     **教训**：同一份逻辑（播放取流 vs 下载取流）千万不要写两份 —— 一份修了另一份没修，
+     DASH 下载就是这么坏的。另外「失败/部分成功/成功」三态判断要贯穿服务、通知、UI 三层。
 
 1. **真机验证**（最重要）：UI 大改 + v3.2.0 新改动全是静态代码没跑过。
    **v3.2.0 重点验证**：
