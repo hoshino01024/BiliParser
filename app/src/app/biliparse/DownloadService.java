@@ -240,6 +240,28 @@ public class DownloadService extends Service {
             }
 
             if (!bvid.isEmpty()) {
+                Downloader.Progress cb = (pct, stage, detail) ->
+                        onTaskProgress(taskId, pct, stage, detail);
+
+                // 稳定模式：B站 走渐进式 MP4（音画已封装好，原样复制，没有 B 帧时序问题）。
+                // 拿不到渐进式地址（部分视频只有 DASH）时自动回退到下面的 DASH 流程。
+                final int mode = new Prefs(this).downloadMode();
+                if (mode == 0) {
+                    try {
+                        JSONObject prog = new BiliApi().getPlayUrlProgressive(bvid, cid, qn);
+                        JSONArray durl = prog.optJSONArray("durl");
+                        String url = durl != null && durl.length() > 0
+                                ? Net.s(durl.optJSONObject(0), "url", "") : "";
+                        if (!url.isEmpty()) {
+                            Downloader.runSingle(this, url, title, cb);
+                            TASKS.setSavedCount(taskId, 1);
+                            return;
+                        }
+                    } catch (Throwable ignored) {
+                        // 回退 DASH：用户仍能把这条视频下下来
+                    }
+                }
+
                 JSONObject data = Engine.getPlayUrl(bvid, cid, qn);
                 Stream st = pickStream(data, qn);
                 if (st == null || st.videoUrl == null || st.videoUrl.isEmpty()) {
@@ -247,9 +269,12 @@ public class DownloadService extends Service {
                     TASKS.setError(taskId, lastError);
                     return;
                 }
-                Downloader.Progress cb = (pct, stage, detail) ->
-                        onTaskProgress(taskId, pct, stage, detail);
-                new Downloader().run(this, st, title, cb);
+                if (mode == 1) {
+                    // 高清模式：重编码去掉 B 帧，播放不卡但慢
+                    new Downloader().runReencode(this, st, title, cb);
+                } else {
+                    new Downloader().run(this, st, title, cb);
+                }
                 TASKS.setSavedCount(taskId, 1);
             } else if (!fileUrl.isEmpty()) {
                 // 抖音 / 微博这类直链几小时就过期：下载前用原始分享链接重新解析一次拿新直链

@@ -176,6 +176,18 @@ public class SettingsActivity extends Activity {
             path.setText(downloadLabel());
         });
 
+        // ---- 下载模式 ----
+        root.addView(ui.sectionTitle("下载模式（B站视频）"));
+        LinearLayout modeCard = ui.filledCard();
+        modeCard.addView(radioRow("稳定优先（推荐）",
+                "用渐进式 MP4，不重封装，播放最流畅；清晰度通常不超过 720P",
+                prefs.downloadMode() == 0, () -> setDownloadMode(0)));
+        modeCard.addView(ui.divider());
+        modeCard.addView(radioRow("高清优先",
+                "DASH 取流后重编码去掉 B 帧，1080P 也不卡；下载更慢、更耗电",
+                prefs.downloadMode() == 1, () -> setDownloadMode(1)));
+        root.addView(modeCard);
+
         // ---- 外观 ----
         root.addView(ui.sectionTitle("外观"));
         LinearLayout themeCard = ui.filledCard();
@@ -455,6 +467,11 @@ public class SettingsActivity extends Activity {
 
     private void setStrategy(String v) {
         prefs.setStrategy(v);
+        build();
+    }
+
+    private void setDownloadMode(int v) {
+        prefs.setDownloadMode(v);
         build();
     }
 

@@ -360,6 +360,29 @@ public class BiliApi {
         return d;
     }
 
+    /**
+     * 稳定下载用：取渐进式 MP4（视频+音频已封装在一起，无需重封装，也没有 B 帧时序问题）。
+     * fnval=0 时 B站 返回 durl 数组；清晰度上限通常 720P，但对下载稳定性来说最省事。
+     */
+    public JSONObject getPlayUrlProgressive(String bvid, long cid, int qn) throws Exception {
+        ensureBuvid(false);
+        Map<String, String> p = new LinkedHashMap<>();
+        p.put("bvid", bvid);
+        p.put("cid", String.valueOf(cid));
+        p.put("fnval", "0");
+        p.put("fourk", "0");
+        if (qn > 0) p.put("qn", String.valueOf(qn));
+        p.put("try_look", "1");
+        String qs = wbiSign(p, mixinKey());
+        JSONObject j = getJson("https://api.bilibili.com/x/player/wbi/playurl?" + qs, "取渐进式地址");
+        if (j.optInt("code", 0) != 0) throw new ApiException(friendly(j));
+        JSONObject d = j.optJSONObject("data");
+        if (d == null || d.optJSONArray("durl") == null || d.optJSONArray("durl").length() == 0) {
+            throw new ApiException("该视频没有渐进式 MP4（可切到高清优先模式）");
+        }
+        return d;
+    }
+
     private static String friendly(JSONObject j) {
         String code = Net.s(j, "code");
         if ("-404".equals(code)) return "视频不存在或已被删除";

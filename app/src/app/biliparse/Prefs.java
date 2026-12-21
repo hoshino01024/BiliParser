@@ -173,6 +173,18 @@ public class Prefs implements ParseConfig {
         sp.edit().putInt("qn", v).apply();
     }
 
+    /**
+     * 下载模式：0 = 稳定优先（B站走渐进式 MP4，不重封装，播放最稳，清晰度通常 ≤720P）；
+     * 1 = 高清优先（DASH 取流后重编码去掉 B 帧，清晰度不丢，但慢且耗电）。
+     */
+    public int downloadMode() {
+        return sp.getInt("download_mode", 0);
+    }
+
+    public void setDownloadMode(int v) {
+        sp.edit().putInt("download_mode", v).apply();
+    }
+
     /** 解析历史：JSON 数组，[{url,title,platform,at}]，最多 10 条。 */
     public String historyJson() {
         return sp.getString("history", "[]");

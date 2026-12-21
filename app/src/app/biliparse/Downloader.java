@@ -6,7 +6,10 @@ import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Context;
 import android.media.MediaCodec;
+import android.media.MediaCodecInfo;
+import android.media.MediaCodecInfo.CodecCapabilities;
 import android.media.MediaExtractor;
+import android.media.Image;
 import android.media.MediaFormat;
 import android.media.MediaMuxer;
 import android.net.Uri;
@@ -123,6 +126,263 @@ public class Downloader {
     private long download(String url, File dest, int basePct, int spanPct, Progress cb, String stage) throws Exception {
         return downloadTo(url, dest, basePct, spanPct, cb, stage,
                 "https://www.bilibili.com/", BiliApi.UA);
+    }
+
+    /**
+     * 高清下载模式：DASH 取流 → 视频解码后重编码成无 B 帧 → 与原始音轨合成。
+     * 比直接拷贝慢很多，但播放端不需要处理 B 帧重排，任何播放器都不卡。
+     */
+    public Uri runReencode(Context ctx, Stream stream, String baseName, Progress cb) throws Exception {
+        File dir = new File(ctx.getCacheDir(), "m4s");
+        if (!dir.exists() && !dir.mkdirs()) throw new Exception("无法创建临时目录");
+        cleanStaleTemp(dir);
+        String tag = uniq();
+        File vf = new File(dir, "v-" + tag + ".m4s");
+        File af = new File(dir, "a-" + tag + ".m4s");
+        File out = new File(dir, "out-" + tag + ".mp4");
+        try {
+            boolean hasAudio = stream.audioUrl != null && !stream.audioUrl.isEmpty();
+            long vsize = download(stream.videoUrl, vf, 2, 62, cb, "下载视频流");
+            long asize = 0;
+            if (hasAudio) asize = download(stream.audioUrl, af, 64, 20, cb, "下载音频流");
+            cb.onProgress(84, "转码中", "正在去掉 B 帧，比直接下载慢，请稍候");
+            try {
+                mergeReencode(vf, hasAudio ? af : null, out, cb);
+            } catch (Throwable e) {
+                // 设备不支持某些编码格式/色彩空间时，重编码会失败；
+                // 视频流已经下好了，回退到直接合并，至少保证能下载成功（可能仍有卡顿）。
+                out.delete();
+                merge(vf, hasAudio ? af : null, out, cb);
+            }
+            cb.onProgress(97, "写入下载目录", fmt(vsize + asize) + " · 请稍候");
+            Uri uri = save(ctx, out, baseName);
+            cb.onProgress(100, "完成", fmt(vsize + asize) + " · 已保存到「" + destLabel(ctx) + "」");
+            return uri;
+        } finally {
+            vf.delete();
+            af.delete();
+            out.delete();
+        }
+    }
+
+    /** 图片/音频通用的 YUV420 平面拷贝：按 cropRect 取可见区域，缩放到编码器对齐后的尺寸。 */
+    private static void copyYuv420(Image img, ByteBuffer dst, int dstW, int dstH) {
+        Image.Plane[] planes = img.getPlanes();
+        android.graphics.Rect crop = img.getCropRect();
+        if (planes == null || planes.length < 3 || crop == null) return;
+        int cw = Math.max(1, crop.width()), ch = Math.max(1, crop.height());
+        dst.clear();
+        for (int p = 0; p < 3; p++) {
+            int sw = (p == 0) ? cw : cw / 2;
+            int sh = (p == 0) ? ch : ch / 2;
+            int dw = (p == 0) ? dstW : dstW / 2;
+            int dh = (p == 0) ? dstH : dstH / 2;
+            if (sw < 1 || sh < 1) continue;
+            Image.Plane plane = planes[p];
+            ByteBuffer src = plane.getBuffer();
+            int rowStride = plane.getRowStride();
+            int pixelStride = Math.max(1, plane.getPixelStride());
+            int base = src.position() + crop.top * rowStride + crop.left * pixelStride;
+            for (int row = 0; row < dh; row++) {
+                int sy = Math.min(row, sh - 1);
+                int pos = base + sy * rowStride;
+                for (int col = 0; col < dw; col++) {
+                    int sx = Math.min(col, sw - 1);
+                    int at = pos + sx * pixelStride;
+                    byte v = 0;
+                    if (at >= 0 && at < src.limit()) {
+                        v = src.get(at);
+                    }
+                    dst.put(v);
+                }
+            }
+        }
+    }
+
+    /** 解码 + 重编码（Baseline Profile 无 B 帧）+ 合成音轨。 */
+    private void mergeReencode(File vf, File af, File out, Progress cb) throws Exception {
+        MediaExtractor vx = new MediaExtractor();
+        MediaExtractor ax = null;
+        MediaCodec dec = null, enc = null;
+        MediaMuxer mux = null;
+        long started = SystemClock.elapsedRealtime();
+        try {
+            vx.setDataSource(vf.getAbsolutePath());
+            int vTrack = firstTrack(vx, "video/");
+            if (vTrack < 0) throw new Exception("视频流解析失败");
+            MediaFormat vfmt = vx.getTrackFormat(vTrack);
+            vx.selectTrack(vTrack);
+            String mime = vfmt.getString(MediaFormat.KEY_MIME);
+            if (mime == null) throw new Exception("视频编码格式未知");
+
+            int w = vfmt.getInteger(MediaFormat.KEY_WIDTH);
+            int h = vfmt.getInteger(MediaFormat.KEY_HEIGHT);
+            int ew = (w + 15) & ~15, eh = (h + 15) & ~15;
+            int fps = 25;
+            if (vfmt.containsKey(MediaFormat.KEY_FRAME_RATE)) {
+                float f = vfmt.getFloat(MediaFormat.KEY_FRAME_RATE);
+                if (f > 0 && f <= 60) fps = Math.round(f);
+            }
+            int bitrate = vfmt.containsKey(MediaFormat.KEY_BIT_RATE)
+                    ? vfmt.getInteger(MediaFormat.KEY_BIT_RATE) : 0;
+            if (bitrate <= 0 || bitrate > 20000000) bitrate = Math.min(8000000, w * h * 5);
+
+            MediaFormat dfmt = new MediaFormat();
+            dfmt.setString(MediaFormat.KEY_MIME, mime);
+            dfmt.setInteger(MediaFormat.KEY_WIDTH, w);
+            dfmt.setInteger(MediaFormat.KEY_HEIGHT, h);
+            dfmt.setInteger(MediaFormat.KEY_COLOR_FORMAT, CodecCapabilities.COLOR_FormatYUV420Flexible);
+            dec = MediaCodec.createDecoderByType(mime);
+            dec.configure(dfmt, null, null, 0);
+            dec.start();
+
+            MediaFormat efmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, ew, eh);
+            efmt.setInteger(MediaFormat.KEY_COLOR_FORMAT, CodecCapabilities.COLOR_FormatYUV420Flexible);
+            efmt.setInteger(MediaFormat.KEY_BIT_RATE, bitrate);
+            efmt.setInteger(MediaFormat.KEY_FRAME_RATE, fps);
+            efmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2);
+            if (Build.VERSION.SDK_INT >= 21) {
+                efmt.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline);
+            }
+            enc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
+            enc.configure(efmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+            enc.start();
+
+            // 音轨先准备好，但要等编码器吐出 INFO_OUTPUT_FORMAT_CHANGED（那时 getOutputFormat 才完整）
+            // 才能建 muxer 并 addTrack，否则 addTrack 会拿到不完整的格式直接抛异常。
+            int aOut = -1;
+            if (af != null && af.exists()) {
+                ax = new MediaExtractor();
+                ax.setDataSource(af.getAbsolutePath());
+                int at = firstTrack(ax, "audio/");
+                if (at >= 0) {
+                    ax.selectTrack(at);
+                } else {
+                    try { ax.release(); } catch (Exception ignored) { }
+                    ax = null;
+                }
+            }
+            MediaFormat aFmt = null;
+            if (ax != null) {
+                for (int i = 0; i < ax.getTrackCount(); i++) {
+                    MediaFormat f = ax.getTrackFormat(i);
+                    String m = f.getString(MediaFormat.KEY_MIME);
+                    if (m != null && m.startsWith("audio/")) { aFmt = f; break; }
+                }
+            }
+
+            MediaCodec.BufferInfo dInfo = new MediaCodec.BufferInfo();
+            MediaCodec.BufferInfo eInfo = new MediaCodec.BufferInfo();
+            boolean vEos = false, encEosSent = false, encEos = false;
+            boolean muxReady = false;
+            int vOut = -1;
+            long lastPts = -1;
+            int frames = 0;
+
+            while (!encEos) {
+                if (!vEos) {
+                    int idx = dec.dequeueInputBuffer(10000);
+                    if (idx >= 0) {
+                        ByteBuffer in = dec.getInputBuffer(idx);
+                        in.clear();
+                        int sz = vx.readSampleData(in, 0);
+                        long pts = vx.getSampleTime();
+                        int flags = (vx.getSampleFlags() & MediaExtractor.SAMPLE_FLAG_SYNC) != 0
+                                ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0;
+                        if (sz < 0) {
+                            dec.queueInputBuffer(idx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+                            vEos = true;
+                        } else {
+                            dec.queueInputBuffer(idx, 0, sz, pts, flags);
+                            vx.advance();
+                        }
+                    }
+                }
+
+                int o = dec.dequeueOutputBuffer(dInfo, 0);
+                if (o >= 0) {
+                    if ((dInfo.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && dInfo.size > 0) {
+                        Image img = dec.getOutputImage(o);
+                        if (img != null) {
+                            int ei = enc.dequeueInputBuffer(10000);
+                            if (ei >= 0) {
+                                ByteBuffer dst = enc.getInputBuffer(ei);
+                                copyYuv420(img, dst, ew, eh);
+                                enc.queueInputBuffer(ei, 0, ew * eh * 3 / 2,
+                                        dInfo.presentationTimeUs, 0);
+                                frames++;
+                            }
+                            img.close();
+                        }
+                    }
+                    dec.releaseOutputBuffer(o, false);
+                    if ((dInfo.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0 && !encEosSent) {
+                        int ei = enc.dequeueInputBuffer(10000);
+                        if (ei >= 0) {
+                            enc.queueInputBuffer(ei, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+                            encEosSent = true;
+                        }
+                    }
+                }
+
+                int eo = enc.dequeueOutputBuffer(eInfo, 0);
+                if (eo == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    mux = new MediaMuxer(out.getAbsolutePath(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
+                    vOut = mux.addTrack(enc.getOutputFormat());
+                    if (aFmt != null) aOut = mux.addTrack(aFmt);
+                    mux.start();
+                    muxReady = true;
+                } else if (eo >= 0) {
+                    if (eInfo.size > 0 && muxReady) {
+                        long pts = eInfo.presentationTimeUs;
+                        if (pts <= lastPts) pts = lastPts + 1;
+                        lastPts = pts;
+                        MediaCodec.BufferInfo bi = new MediaCodec.BufferInfo();
+                        bi.set(0, eInfo.size, pts, eInfo.flags);
+                        ByteBuffer buf = enc.getOutputBuffer(eo);
+                        mux.writeSampleData(vOut, buf, bi);
+                    }
+                    enc.releaseOutputBuffer(eo, false);
+                    if ((eInfo.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) encEos = true;
+                }
+
+                if (frames > 0 && frames % 90 == 0) {
+                    cb.onProgress(84 + (int) (10 * Math.min(1.0,
+                            (double) frames / Math.max(1.0, (double) durOf(vfmt) / 40000.0))),
+                            "转码中", "已处理 " + frames + " 帧 · " + eta(started, frames * 40000L, durOf(vfmt)));
+                }
+            }
+
+            // 音轨原样写入：AAC 没有 B 帧，PTS 单调，不需要重编码
+            if (muxReady && ax != null && aOut >= 0) {
+                MediaCodec.BufferInfo ai = new MediaCodec.BufferInfo();
+                ByteBuffer abuf = ByteBuffer.allocateDirect(2 * 1024 * 1024);
+                long lastA = -1;
+                while (true) {
+                    abuf.clear();
+                    int sz = ax.readSampleData(abuf, 0);
+                    if (sz < 0) break;
+                    long pts = ax.getSampleTime();
+                    if (pts <= lastA) pts = lastA + 1;
+                    lastA = pts;
+                    ai.set(0, sz, pts, 0);
+                    mux.writeSampleData(aOut, abuf, ai);
+                    ax.advance();
+                }
+            }
+            cb.onProgress(95, "合并音视频", "收尾…");
+        } finally {
+            try { if (mux != null) { mux.stop(); mux.release(); } } catch (Exception ignored) { }
+            try { if (dec != null) { dec.stop(); dec.release(); } } catch (Exception ignored) { }
+            try { if (enc != null) { enc.stop(); enc.release(); } } catch (Exception ignored) { }
+            try { vx.release(); } catch (Exception ignored) { }
+            try { if (ax != null) ax.release(); } catch (Exception ignored) { }
+        }
+    }
+
+    private static long durOf(MediaFormat f) {
+        try { return f.containsKey(MediaFormat.KEY_DURATION) ? f.getLong(MediaFormat.KEY_DURATION) : 0; }
+        catch (Throwable ignored) { return 0; }
     }
 
     private static long downloadTo(String url, File dest, int basePct, int spanPct, Progress cb,
