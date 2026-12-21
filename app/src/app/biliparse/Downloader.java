@@ -313,7 +313,9 @@ public class Downloader {
     }
 
     /**
-     * 读一条轨道所有样本的 PTS（解码顺序）。用 1 字节缓冲只为推进 extractor，不拷贝样本数据。
+     * 读一条轨道所有样本的 PTS（解码顺序）。
+     * 缓冲必须够装下整个样本：AOSP 的 MediaExtractor.readSampleData 遇到缓冲不足会返回错误，
+     * JNI 层抛的是「无消息的 IllegalArgumentException」——表现就是下载突然失败且看不到原因。
      */
     private long[] collectPts(File f, String mimePrefix) throws Exception {
         MediaExtractor ex = new MediaExtractor();
@@ -323,9 +325,10 @@ public class Downloader {
             if (track < 0) throw new Exception("找不到 " + mimePrefix + " 轨道");
             ex.selectTrack(track);
             List<Long> list = new ArrayList<Long>();
-            ByteBuffer one = ByteBuffer.allocate(1);
+            ByteBuffer scratch = ByteBuffer.allocateDirect(2 * 1024 * 1024);
             while (true) {
-                if (ex.readSampleData(one, 0) < 0) break;
+                scratch.clear();
+                if (ex.readSampleData(scratch, 0) < 0) break;
                 long pts = ex.getSampleTime();
                 list.add(pts < 0 ? 0L : pts);
                 if (!ex.advance()) break;
