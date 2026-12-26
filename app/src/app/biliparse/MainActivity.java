@@ -109,6 +109,7 @@ public class MainActivity extends Activity {
     private Button downloadBtn;
     /** 混合媒体（视频+图片）才显示的第三个按钮：查看图集。 */
     private Button galleryBtn;
+    private Button authorHomeBtn;
     private Button parseBtn;
     /** 骨架屏上的「取消解析」按钮；解析中才显示。 */
     private Button cancelParseBtn;
@@ -695,6 +696,17 @@ public class MainActivity extends Activity {
         ui.styleButton(downloadBtn, false);
         btnRow.addView(downloadBtn, new LinearLayout.LayoutParams(0, ui.dp(44), 1f));
         resultBox.addView(btnRow);
+
+        // 作者主页入口：解析出视频后，下面单独一行「进入 UP 主主页」
+        authorHomeBtn = new Button(this);
+        authorHomeBtn.setText("进入 UP 主主页");
+        ui.styleOutlined(authorHomeBtn);
+        authorHomeBtn.setVisibility(View.GONE);
+        authorHomeBtn.setOnClickListener(v -> openAuthorHome());
+        LinearLayout.LayoutParams ahp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ui.dp(42));
+        ahp.topMargin = ui.dp(8);
+        resultBox.addView(authorHomeBtn, ahp);
 
         // 次级操作入口：长按封面弹出（复制视频链接 / 下载封面 / 复制封面链接）
         // 长按提示放在参数行下方，避免用户不知道有这个手势
@@ -1369,6 +1381,14 @@ public class MainActivity extends Activity {
             downloadBtn.setText("下载");
         }
 
+        // 有作者主页 ID 才显示「进入主页」按钮；B站显示「进入 UP 主主页」，快手显示「进入作者主页」
+        boolean hasHome = r.authorMid != null && !r.authorMid.isEmpty();
+        authorHomeBtn.setVisibility(hasHome ? View.VISIBLE : View.GONE);
+        if (hasHome) {
+            authorHomeBtn.setText(Platforms.BILI.equals(r.platform)
+                    ? "进入 UP 主主页" : "进入作者主页");
+        }
+
         showSkeleton(false);
         if (homeBox != null) homeBox.setVisibility(View.GONE);
         resultBox.setVisibility(View.VISIBLE);
@@ -1812,6 +1832,15 @@ public class MainActivity extends Activity {
         } catch (Exception e) {
             say("打不开图集：" + (e.getMessage() == null ? e.toString() : e.getMessage()));
         }
+    }
+
+    /** 从结果卡「进入主页」：按作者 ID 打开对应平台的个人主页页。 */
+    private void openAuthorHome() {
+        if (current == null || current.authorMid == null || current.authorMid.isEmpty()) return;
+        Intent it = new Intent(this, ProfileActivity.class);
+        it.putExtra(ProfileActivity.EXTRA_PLATFORM, current.platform);
+        it.putExtra(ProfileActivity.EXTRA_MID, current.authorMid);
+        startActivityProfile(it);
     }
 
     /** 打开快手主页作品列表页；已解析结果走静态传递，避免重复请求。 */

@@ -3,7 +3,14 @@
 > 手机端「视频解析」App：多平台聚合解析 + 原生播放器 + 下载。零依赖、无 Gradle、手写 View。
 > 旧版长篇历史见 git（bili-android 已建仓，首次提交即 v2.8.7 全量）与 CHANGELOG.txt。
 
-## ✅ 已发版 v3.3.7（2026-12-26 晚）—— 当前最新
+## ⚠️ 本地未发布 v3.3.8（2026-12-26 晚）—— 修复视频误判主页 + 主页入口按钮
+
+> - **P0 修复**：`BiliSpaceApi.resolveMid` 原来在拿到非 space 的 200 页面后还会读 HTML body 搜 `/space/<mid>`；B站视频页 HTML 必带 UP 主主页链接，导致 **b23.tv 视频短链全被误判成 UP 主主页**。改为只认「最终跳转 URL 的路径」，视频页直接抛异常让 `startParse` 落回 `Engine.parseAuto`。
+> - **新功能**：单视频结果卡下方新增「进入 UP 主主页 / 进入作者主页」按钮（`authorHomeBtn`）。`Parsed` 新增 `authorMid`（B站 `owner.mid`、快手 `userEid`）；`ProfileActivity` 新增 `EXTRA_MID`，按 mid 直接拉主页。
+> - **内核升 v13**：改了 Provider/KuaishouApi/Parsed，core-v13.dex 66784 字节 sha256 `51318765149110ac…`。
+> - 测试 9 组全绿（TestBiliSpace 194 断言）；APK v3.3.8/code38 sha256 `e7d4882918aeda76…`，待发版。
+
+## ✅ 已发版 v3.3.7（2026-12-26 晚）
 
 > - 发版核对：Release `v3.3.7` 资产 `BiliParser-v37.apk`（190085 字节，sha256 `ba2257f907c53e3f…`）；线上 update.json v37/3.3.7/带签名/sha256 一致；内核 v12 不变（core.json 回读一致）。源码已推 main（commit `7a5bf85` 功能 + `7590c9c` 发布 + `0434c13` 清单），工作树 clean；`publish-update.mjs` 一次成功。
 

@@ -149,6 +149,7 @@ public final class KuaishouApi {
         p.platform = Platforms.KUAISHOU;
         p.title = Net.s(photo, "caption");
         p.author = Net.s(photo, "userName");
+        p.authorMid = Net.s(photo, "userEid");
         p.cover = firstUrl(photo.optJSONArray("coverUrls"));
         p.width = photo.optInt("width", 0);
         p.height = photo.optInt("height", 0);
@@ -654,6 +655,7 @@ public final class KuaishouApi {
         p.photoType = Net.s(f, "photoType");
         p.title = Net.s(f, "caption");
         p.author = Net.s(f, "userName");
+        p.authorMid = Net.s(f, "userEid");
         p.cover = firstUrl(f.optJSONArray("coverUrls"));
         p.width = f.optInt("width", 0);
         p.height = f.optInt("height", 0);

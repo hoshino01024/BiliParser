@@ -17,6 +17,8 @@ public final class Parsed {
     public String providerId = "";
     public String title = "";
     public String author = "";
+    /** 作者主页 ID：B站 owner.mid、快手 userEid。非空时结果卡显示「进入主页」按钮。 */
+    public String authorMid = "";
     public String cover = "";
     public long durationMs = 0;
     public int width = 0;

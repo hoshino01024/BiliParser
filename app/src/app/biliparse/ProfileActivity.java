@@ -47,6 +47,8 @@ public class ProfileActivity extends Activity {
 
     public static final String EXTRA_LINK = "profile_link";
     public static final String EXTRA_PLATFORM = "profile_platform";
+    /** 从视频结果卡「进入主页」跳过来时，直接给作者 ID（无需先解析分享短链）。 */
+    public static final String EXTRA_MID = "profile_mid";
 
     /** 主页链接已在 MainActivity 解析好，静态传递避免重复请求；进程被回收时为空，走 link 重解析。 */
     static KuaishouApi.ProfileResult pending;
@@ -83,12 +85,18 @@ public class ProfileActivity extends Activity {
         super.onCreate(b);
         Intent it = getIntent();
         link = it == null ? "" : nz(it.getStringExtra(EXTRA_LINK));
+        String mid = it == null ? "" : nz(it.getStringExtra(EXTRA_MID));
         String plat = it == null ? "" : nz(it.getStringExtra(EXTRA_PLATFORM));
         isBili = Platforms.BILI.equals(plat);
-        if (link.isEmpty()) {
+        if (link.isEmpty() && mid.isEmpty()) {
             Toast.makeText(this, "没有主页链接", Toast.LENGTH_SHORT).show();
             finish();
             return;
+        }
+        // 从视频结果卡带 mid 跳进来：B站按 mid 直接拉，快手拼 /fw/user/<eid>
+        if (link.isEmpty() && !mid.isEmpty()) {
+            link = isBili ? "https://space.bilibili.com/" + mid
+                    : "https://c.kuaishou.com/fw/user/" + mid;
         }
         final KuaishouApi.ProfileResult handedKs = pending;
         final BiliSpaceApi.SpaceResult handedBili = pendingBili;

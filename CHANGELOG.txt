@@ -1,3 +1,9 @@
+v3.3.8：修复 b23.tv 视频误判主页 + 结果卡加「进入主页」按钮
+· 修复（P0）：b23.tv 视频短链被全部解析成 UP 主主页 —— resolveMid 在拿到视频页 HTML 后还从 body 里搜 /space/<mid>，而视频页必带作者主页链接；改为只在最终跳转 URL 的路径里认 mid，视频页直接落回单视频解析
+· 新增：单视频结果卡下方加「进入 UP 主主页 / 进入作者主页」按钮（Parsed 新增 authorMid，B站填 owner.mid、快手填 userEid）；点开直接进入对应主页作品列表，支持继续加载更多
+· 内核升 v13（改了 Provider/KuaishouApi/Parsed，必须重建内核）
+· 测试：TestBiliSpace 增补视频 URL 不提取 mid 断言，全套 9 组全绿
+
 v3.3.7：B站个人主页解析 + UI 优化 + 历史记录统一
 · 新增：B站个人主页解析（b23.tv / space.bilibili.com / m.bilibili.com/space）—— 本地读 card（昵称/头像/签名/粉丝/关注）+ arc/search（App UA 免 WBI，每页 30 条，支持加载更多与播放/评论/弹幕数）
 · 新增：主页点开 B站作品走完整解析拿 DASH/清晰度，回到主界面展示结果卡；快手主页仍走单作品重解析进预览页

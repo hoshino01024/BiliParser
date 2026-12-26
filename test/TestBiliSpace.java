@@ -90,6 +90,8 @@ public class TestBiliSpace {
         ck("3493273484135157".equals(midFromUrl("https://m.bilibili.com/space/3493273484135157?plat_id=1")), "m 空间提取 mid");
         ck("3493273484135157".equals(midFromUrl("https://space.bilibili.com/3493273484135157/video")), "web 空间提取 mid");
         ck("".equals(midFromUrl("https://www.bilibili.com/video/BV1bqy5zJE3W")), "视频页不提取 mid");
+        ck("".equals(midFromUrl("https://m.bilibili.com/video/BV1bqy5zJE3W?spm_id_from=333.999")), "m 视频页不提取 mid");
+        ck("".equals(midFromUrl("https://b23.tv/ljHPqFe")), "b23.tv 短链本身不提取 mid（需跟随跳转）");
 
         // 时长解析
         ck(parseLength("01:00") == 60, "01:00 → 60");

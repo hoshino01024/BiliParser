@@ -654,6 +654,7 @@ public abstract class Provider {
             p.title = Net.s(view, "title");
             JSONObject owner = view.optJSONObject("owner");
             p.author = owner == null ? "" : Net.s(owner, "name");
+            if (owner != null) p.authorMid = Net.s(owner, "mid");
             p.cover = https(Net.s(view, "pic"));
             p.durationMs = view.optLong("duration", 0) * 1000;
             fillStats(p, view); // B站 stat：view/like/favorite/reply/coin/share/danmaku

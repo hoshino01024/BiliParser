@@ -127,7 +127,12 @@ public final class BiliSpaceApi {
         return out;
     }
 
-    /** 跟随跳转，从 b23.tv / m.bilibili.com/space/<mid> 里抠出数字 mid。 */
+    /**
+     * 跟随跳转，从最终落点 URL 的「路径」里抠出数字 mid。
+     * 关键：绝不能从页面 HTML body 里搜 /space/<id> —— 视频页里一定带 UP 主主页链接，
+     * 那样会把 b23.tv 视频短链误判成个人主页（v3.3.7 的真 bug）。
+     * 只有落点 URL 本身是 space 页面才认；视频页直接抛异常让上层落回单视频解析。
+     */
     private static String resolveMid(String link) throws Exception {
         String cur = link;
         for (int hop = 0; hop < MAX_HOPS; hop++) {
@@ -146,11 +151,7 @@ public final class BiliSpaceApi {
                     cur = new URI(cur).resolve(loc).toString();
                     continue;
                 }
-                // 有些 b23.tv 短链不跳转，而是页面里带 mid；读一小段 HTML 兜底
-                String body = read(c);
-                m = midFromUrl(body);
-                if (!m.isEmpty()) return m;
-                // 不是主页（比如 b23.tv 视频短链），抛出让上层落回单视频解析
+                // 到此为止：最终 URL 不是 space 页 → 这就是视频/其他链接，落回单作品解析
                 throw new Exception("这不是 B 站个人主页链接");
             } finally {
                 c.disconnect();
@@ -159,6 +160,7 @@ public final class BiliSpaceApi {
         throw new Exception("B 站链接跳转次数过多");
     }
 
+    /** 只匹配 URL 路径形式的 mid（space.bilibili.com/<mid> 或 /space/<mid>），不扫整个文档。 */
     private static String midFromUrl(String s) {
         if (s == null) return "";
         java.util.regex.Matcher m = java.util.regex.Pattern
