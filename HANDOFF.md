@@ -3,7 +3,13 @@
 > 手机端「视频解析」App：多平台聚合解析 + 原生播放器 + 下载。零依赖、无 Gradle、手写 View。
 > 旧版长篇历史见 git（bili-android 已建仓，首次提交即 v2.8.7 全量）与 CHANGELOG.txt。
 
-## ⚠️ 本地未发布 v3.3.10（2026-12-26 晚）—— 主页按钮只留 B站 + 国内更新源
+## ✅ 已发版 v3.3.10（2026-12-26 晚）—— 当前最新
+
+> - GitHub Release `v3.3.10` 资产 `BiliParser-v40.apk`（194181 字节，sha256 `a9465c4031b5167b…`），清单回读 v40 带签名；内核 v14 不变。源码已推 main（`b564081` + `b744840`），工作树 clean。
+> - **国内源 + GitHub 源双线就绪**：App 默认走 `api.荃运荟.cn/biliparser/`（国内直连），GitHub raw 备用；两处清单/APK sha256 完全一致。
+> - 以后发版顺序：`build.sh` → `build-core.sh`（若改解析层）→ `publish-update.mjs`（GitHub）→ `publish-cf.mjs`（Cloudflare Pages 国内源）。
+
+## ⚠️ 历史记录（v3.3.10 发版前，本地构建态）—— 主页按钮只留 B站 + 国内更新源
 
 > - **主页按钮**：`MainActivity.applyParsed` 只在 `Platforms.BILI` 且有 `authorMid` 时显示「进入 UP 主主页」；其他平台不显示。`openAuthorHome` 简化为仅 B站站内跳转。
 > - **国内更新源**：`Updater.DEFAULT_SOURCE = https://api.荃运荟.cn/biliparser/update.json`，`DEFAULT_CORE_SOURCE = .../core.json`，`APK_HOSTS` 加 `api.荃运荟.cn` 与 `api.xn--pl1a5b634c.cn`。
