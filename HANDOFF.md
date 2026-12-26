@@ -3,7 +3,14 @@
 > 手机端「视频解析」App：多平台聚合解析 + 原生播放器 + 下载。零依赖、无 Gradle、手写 View。
 > 旧版长篇历史见 git（bili-android 已建仓，首次提交即 v2.8.7 全量）与 CHANGELOG.txt。
 
-## ✅ 已发版 v3.3.8（2026-12-26 晚）—— 当前最新
+## ⚠️ 本地未发布 v3.3.9（2026-12-26 晚）—— 进入主页全平台适配
+
+> - `Parsed.authorHomeUrl` + `Provider.firstId/homeUrl`：B站/快手/抖音/小红书/微博/X/TikTok 七平台尽力提取作者 ID 拼主页 URL（实测微博 `author.id`、TikTok `author.unique_id` 有效）。
+> - `MainActivity.openAuthorHome`：B站/快手走 App 内 ProfileActivity；其余平台或没 mid 时用 `ACTION_VIEW` 打开 URL（系统交给对应 App 或浏览器）。
+> - 内核升 v14（core-v14.dex 68668 字节 sha256 `13d997a19d7803dd…`）；测试新增 TestAuthorHome 14 断言，全套 10 组全绿。
+> - APK v3.3.9/code39 sha256 `47c92706194e25f3…`，待发版。
+
+## ✅ 已发版 v3.3.8（2026-12-26 晚）
 
 > - 发版核对：Release `v3.3.8` 资产 `BiliParser-v38.apk`（190085 字节，sha256 `e7d4882918aeda76…`）；线上 update.json v38/3.3.8/带签名一致；内核 core-v13.dex（66784 字节，sha256 `51318765149110ac…`）+ 签名 core.json 上线回读 v13 一致。源码已推 main（`b7db8c4` 修复 + `6400bac` 内核版本 + `4c993aa` 清单），工作树 clean，发布脚本一次成功。
 

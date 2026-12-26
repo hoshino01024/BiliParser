@@ -1,3 +1,9 @@
+v3.3.9：「进入作者主页」适配全平台
+· 新增：Parsed.authorHomeUrl，各 Provider 尽力提取作者 ID 并拼主页 URL
+· 适配：B站(space.bilibili.com/mid)、快手(c.kuaishou.com/fw/user/eid)、抖音(douyin.com/user/sec_uid)、小红书(xiaohongshu.com/user/profile/id)、微博(weibo.com/u/id)、X(x.com/screen_name)、TikTok(tiktok.com/@unique_id)
+· 点击行为：B站/快手进 App 内主页作品列表；其余平台用系统 ACTION_VIEW 打开（装了对应 App 会直接接管）
+· 内核升 v14；测试新增 TestAuthorHome 14 断言，全套 10 组全绿
+
 v3.3.8：修复 b23.tv 视频误判主页 + 结果卡加「进入主页」按钮
 · 修复（P0）：b23.tv 视频短链被全部解析成 UP 主主页 —— resolveMid 在拿到视频页 HTML 后还从 body 里搜 /space/<mid>，而视频页必带作者主页链接；改为只在最终跳转 URL 的路径里认 mid，视频页直接落回单视频解析
 · 新增：单视频结果卡下方加「进入 UP 主主页 / 进入作者主页」按钮（Parsed 新增 authorMid，B站填 owner.mid、快手填 userEid）；点开直接进入对应主页作品列表，支持继续加载更多

@@ -423,6 +423,35 @@ public abstract class Provider {
         }
     }
 
+    /**
+     * 从作者对象里挑第一个非空 ID（各平台命名不一，容错）。
+     * 注意：author 可能是字符串（快手 BugPk 就是），返回空串。
+     */
+    static String firstId(JSONObject o, String... keys) {
+        if (o == null) return "";
+        for (String k : keys) {
+            String v = str(o, k);
+            if (!v.isEmpty() && !"0".equals(v)) return v;
+        }
+        return "";
+    }
+
+    /** 拼各平台作者主页 URL；拿不到 ID 就返回空串，按钮自动隐藏。 */
+    static String homeUrl(String platform, String id) {
+        if (platform == null || id == null || id.isEmpty()) return "";
+        switch (platform) {
+            case Platforms.BILI: return "https://space.bilibili.com/" + id;
+            case Platforms.KUAISHOU: return "https://c.kuaishou.com/fw/user/" + id;
+            case Platforms.DOUYIN: return "https://www.douyin.com/user/" + id;
+            case Platforms.XHS: return "https://www.xiaohongshu.com/user/profile/" + id;
+            case Platforms.WEIBO: return "https://weibo.com/u/" + id;
+            case Platforms.TWITTER: return "https://x.com/" + id;
+            case Platforms.TIKTOK: return id.startsWith("@") ? "https://www.tiktok.com/" + id
+                    : "https://www.tiktok.com/@" + id;
+            default: return "";
+        }
+    }
+
     /** X/Twitter 语义映射：favorite=点赞、retweet=转发、bookmark=收藏、views.count=播放。 */
     static void fillXStats(Parsed p, JSONObject o) {
         if (o == null) return;
@@ -654,7 +683,10 @@ public abstract class Provider {
             p.title = Net.s(view, "title");
             JSONObject owner = view.optJSONObject("owner");
             p.author = owner == null ? "" : Net.s(owner, "name");
-            if (owner != null) p.authorMid = Net.s(owner, "mid");
+            if (owner != null) {
+                p.authorMid = Net.s(owner, "mid");
+                p.authorHomeUrl = homeUrl(Platforms.BILI, p.authorMid);
+            }
             p.cover = https(Net.s(view, "pic"));
             p.durationMs = view.optLong("duration", 0) * 1000;
             fillStats(p, view); // B站 stat：view/like/favorite/reply/coin/share/danmaku
@@ -698,6 +730,18 @@ public abstract class Provider {
             if (p.author.isEmpty()) {
                 JSONObject user = d.optJSONObject("user");
                 if (user != null) p.author = str(user, "name");
+            }
+            String aid = firstId(author, "sec_uid", "uid", "user_id", "id", "mid");
+            if (aid.isEmpty()) {
+                JSONObject user = d.optJSONObject("user");
+                aid = firstId(user, "sec_uid", "uid", "user_id", "id", "mid");
+            }
+            if (aid.isEmpty()) aid = firstId(d, "sec_uid", "uid", "user_id", "author_id");
+            if ("bili".equals(plat)) {
+                p.authorMid = aid;
+                p.authorHomeUrl = homeUrl(Platforms.BILI, aid);
+            } else {
+                p.authorHomeUrl = homeUrl(Platforms.DOUYIN, aid);
             }
 
             List<String> imgs = strings(d.optJSONArray("images"));
@@ -763,7 +807,12 @@ public abstract class Provider {
             p.title = firstNonEmpty(str(item, "title"), str(item, "desc"));
             p.cover = https(str(item, "cover"));
             JSONObject author = d.optJSONObject("author");
-            if (author != null) p.author = str(author, "name");
+            if (author != null) {
+                p.author = str(author, "name");
+                String uid = firstId(author, "sec_uid", "uid", "user_id", "id");
+                if (uid.isEmpty()) uid = firstId(item, "sec_uid", "uid", "user_id");
+                p.authorHomeUrl = homeUrl(Platforms.DOUYIN, uid);
+            }
             p.fileUrl = https(str(item, "url"));
             List<String> imgs = strings(item.optJSONArray("images"));
             if (p.fileUrl.isEmpty() && !imgs.isEmpty()) {
@@ -828,6 +877,8 @@ public abstract class Provider {
             }
             p.cover = https(str(d, "cover"));
             p.fileUrl = https(str(d, "url"));
+            // 快手 BugPk 的 author 常是字符串没有 ID，只有当它是对象且带 id 时才填
+            p.authorHomeUrl = homeUrl("kuaishou", firstId(d.optJSONObject("author"), "eid", "userEid", "user_id", "id"));
             List<String> imgs = strings(d.optJSONArray("images"));
             if (p.fileUrl.isEmpty() && !imgs.isEmpty()) {
                 p.kind = "images";
@@ -870,7 +921,12 @@ public abstract class Provider {
             p.platform = Platforms.XHS;
             p.title = firstNonEmpty(str(d, "title"), str(d, "desc"));
             JSONObject author = d.optJSONObject("author");
-            if (author != null) p.author = str(author, "name");
+            if (author != null) {
+                p.author = str(author, "name");
+                String uid = firstId(author, "user_id", "uid", "id", "red_id");
+                if (uid.isEmpty()) uid = firstId(d, "user_id", "author_id");
+                p.authorHomeUrl = homeUrl(Platforms.XHS, uid);
+            }
             p.cover = https(str(d, "cover"));
             List<String> imgs = strings(d.optJSONArray("images"));
             p.fileUrl = https(str(d, "url"));
@@ -912,7 +968,11 @@ public abstract class Provider {
             p.platform = Platforms.WEIBO;
             p.title = firstNonEmpty(str(d, "title"), str(d, "desc"));
             JSONObject author = d.optJSONObject("author");
-            if (author != null) p.author = str(author, "name");
+            if (author != null) {
+                p.author = str(author, "name");
+                String uid = firstId(author, "id", "uid", "user_id");
+                p.authorHomeUrl = homeUrl(Platforms.WEIBO, uid);
+            }
             p.cover = https(Net.unwrapProxy(str(d, "cover")));
             p.fileUrl = https(Net.unwrapProxy(str(d, "url")));
             if (p.fileUrl.isEmpty()) {
@@ -963,7 +1023,11 @@ public abstract class Provider {
             p.platform = Platforms.TWITTER;
             p.title = oneLine(str(j, "text"));
             JSONObject user = j.optJSONObject("user");
-            if (user != null) p.author = firstNonEmpty(str(user, "name"), str(user, "screen_name"));
+            if (user != null) {
+                p.author = firstNonEmpty(str(user, "name"), str(user, "screen_name"));
+                String handle = firstNonEmpty(str(user, "screen_name"), str(user, "id_str"));
+                p.authorHomeUrl = homeUrl(Platforms.TWITTER, handle);
+            }
 
             JSONArray details = j.optJSONArray("mediaDetails");
             if (details == null || details.length() == 0) throw new Exception("这条推文没有图片或视频");
@@ -1201,6 +1265,8 @@ public abstract class Provider {
             if (isVx()) {
                 p.title = oneLine(str(j, "text"));
                 p.author = firstNonEmpty(str(j, "user_name"), str(j, "user_screen_name"));
+                String handle = firstNonEmpty(str(j, "user_screen_name"), str(j, "user_id"));
+                p.authorHomeUrl = homeUrl(Platforms.TWITTER, handle);
                 p.cover = https(str(j, "user_profile_image_url"));
             JSONArray media = j.optJSONArray("media_extended");
             String video = "";
@@ -1247,7 +1313,11 @@ public abstract class Provider {
                 if (tweet == null) throw new Exception("推文不存在或接口异常");
                 p.title = oneLine(str(tweet, "text"));
                 JSONObject a = tweet.optJSONObject("author");
-                if (a != null) p.author = firstNonEmpty(str(a, "name"), str(a, "screen_name"));
+                if (a != null) {
+                    p.author = firstNonEmpty(str(a, "name"), str(a, "screen_name"));
+                    String handle = firstNonEmpty(str(a, "screen_name"), str(a, "id_str"));
+                    p.authorHomeUrl = homeUrl(Platforms.TWITTER, handle);
+                }
                 parseFxMedia(tweet, p);
             }
             if (p.fileUrl.isEmpty() && p.images.isEmpty()) throw new Exception("这条推文没有可下载的媒体");
@@ -1308,7 +1378,11 @@ public abstract class Provider {
             p.platform = Platforms.TIKTOK;
             p.title = str(d, "title");
             JSONObject author = d.optJSONObject("author");
-            if (author != null) p.author = str(author, "nickname");
+            if (author != null) {
+                p.author = str(author, "nickname");
+                String uid = firstNonEmpty(str(author, "unique_id"), str(author, "id"));
+                p.authorHomeUrl = homeUrl(Platforms.TIKTOK, uid);
+            }
             p.cover = https(str(d, "origin_cover"));
             if (p.cover.isEmpty()) p.cover = https(str(d, "cover"));
             p.fileUrl = https(str(d, "hdplay"));

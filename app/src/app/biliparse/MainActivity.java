@@ -1381,8 +1381,9 @@ public class MainActivity extends Activity {
             downloadBtn.setText("下载");
         }
 
-        // 有作者主页 ID 才显示「进入主页」按钮；B站显示「进入 UP 主主页」，快手显示「进入作者主页」
-        boolean hasHome = r.authorMid != null && !r.authorMid.isEmpty();
+        // 拿到作者主页 ID 或 URL 就显示「进入主页」按钮
+        boolean hasHome = (r.authorMid != null && !r.authorMid.isEmpty())
+                || (r.authorHomeUrl != null && !r.authorHomeUrl.isEmpty());
         authorHomeBtn.setVisibility(hasHome ? View.VISIBLE : View.GONE);
         if (hasHome) {
             authorHomeBtn.setText(Platforms.BILI.equals(r.platform)
@@ -1834,13 +1835,34 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** 从结果卡「进入主页」：按作者 ID 打开对应平台的个人主页页。 */
+    /**
+     * 从结果卡「进入主页」：
+     * - B站/快手有 authorMid → 进 App 内主页作品列表（可翻页/点开）
+     * - 其他平台或没有 mid 但有 URL → 用系统打开作者主页（装了对应 App 会直接接管，否则浏览器）
+     */
     private void openAuthorHome() {
-        if (current == null || current.authorMid == null || current.authorMid.isEmpty()) return;
-        Intent it = new Intent(this, ProfileActivity.class);
-        it.putExtra(ProfileActivity.EXTRA_PLATFORM, current.platform);
-        it.putExtra(ProfileActivity.EXTRA_MID, current.authorMid);
-        startActivityProfile(it);
+        if (current == null) return;
+        boolean internal = current.authorMid != null && !current.authorMid.isEmpty()
+                && (Platforms.BILI.equals(current.platform) || Platforms.KUAISHOU.equals(current.platform));
+        if (internal) {
+            Intent it = new Intent(this, ProfileActivity.class);
+            it.putExtra(ProfileActivity.EXTRA_PLATFORM, current.platform);
+            it.putExtra(ProfileActivity.EXTRA_MID, current.authorMid);
+            startActivityProfile(it);
+            return;
+        }
+        String url = current.authorHomeUrl;
+        if (url == null || url.isEmpty()) {
+            say("这个接口没返回作者主页信息");
+            return;
+        }
+        try {
+            Intent it = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+            it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(it);
+        } catch (Throwable ignored) {
+            say("打不开作者主页：" + url);
+        }
     }
 
     /** 打开快手主页作品列表页；已解析结果走静态传递，避免重复请求。 */

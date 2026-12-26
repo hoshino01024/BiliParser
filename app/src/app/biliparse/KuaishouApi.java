@@ -150,6 +150,7 @@ public final class KuaishouApi {
         p.title = Net.s(photo, "caption");
         p.author = Net.s(photo, "userName");
         p.authorMid = Net.s(photo, "userEid");
+        p.authorHomeUrl = p.authorMid.isEmpty() ? "" : "https://c.kuaishou.com/fw/user/" + p.authorMid;
         p.cover = firstUrl(photo.optJSONArray("coverUrls"));
         p.width = photo.optInt("width", 0);
         p.height = photo.optInt("height", 0);

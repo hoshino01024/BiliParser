@@ -19,6 +19,8 @@ public final class Parsed {
     public String author = "";
     /** 作者主页 ID：B站 owner.mid、快手 userEid。非空时结果卡显示「进入主页」按钮。 */
     public String authorMid = "";
+    /** 作者主页完整 URL（各平台尽力提取；本 App 不能本地拉主页时用系统跳转打开）。 */
+    public String authorHomeUrl = "";
     public String cover = "";
     public long durationMs = 0;
     public int width = 0;
