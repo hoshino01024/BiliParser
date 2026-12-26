@@ -3,7 +3,11 @@
 > 手机端「视频解析」App：多平台聚合解析 + 原生播放器 + 下载。零依赖、无 Gradle、手写 View。
 > 旧版长篇历史见 git（bili-android 已建仓，首次提交即 v2.8.7 全量）与 CHANGELOG.txt。
 
-## ⚠️ 本地未发布 v3.3.9（2026-12-26 晚）—— 进入主页全平台适配
+## ✅ 已发版 v3.3.9（2026-12-26 晚）—— 当前最新
+
+> - 发版核对：Release `v3.3.9` 资产 `BiliParser-v39.apk`（194181 字节，sha256 `47c92706194e25f3…`）；线上 update.json v39/3.3.9/带签名一致；内核 core-v14.dex（68668 字节，sha256 `13d997a19d7803dd…`）+ 签名 core.json 上线回读一致。源码已推 main（`4f5c461` 功能 + `88996fb` 清单），工作树 clean，发布脚本一次成功。
+
+## ⚠️ 历史记录（v3.3.9 发版前，本地构建态）—— 进入主页全平台适配
 
 > - `Parsed.authorHomeUrl` + `Provider.firstId/homeUrl`：B站/快手/抖音/小红书/微博/X/TikTok 七平台尽力提取作者 ID 拼主页 URL（实测微博 `author.id`、TikTok `author.unique_id` 有效）。
 > - `MainActivity.openAuthorHome`：B站/快手走 App 内 ProfileActivity；其余平台或没 mid 时用 `ACTION_VIEW` 打开 URL（系统交给对应 App 或浏览器）。
