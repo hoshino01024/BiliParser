@@ -84,6 +84,8 @@ public class MainActivity extends Activity {
         return Math.max(2048, Math.min(kb, 32 * 1024));
     }
     private String lastLink = "";
+    /** 从主页列表点进某个作品时，已解析好的结果经此静态字段带回主界面（取走即清）。 */
+    static Parsed pendingParsed;
     private TextView hint;
     private LinearLayout resultBox;
     private LinearLayout homeBox;
@@ -99,6 +101,7 @@ public class MainActivity extends Activity {
     private FrameLayout badgeHolder;
     private LinearLayout skeletonBox;
     private TextView videoMeta;
+    private LinearLayout statsRow;
     private LinearLayout chipRow;
     private LinearLayout qualityBox;
 
@@ -277,6 +280,16 @@ public class MainActivity extends Activity {
     private void handleIntent(Intent intent) {
         if (intent == null) {
             readClipboard();
+            return;
+        }
+        // 从主页列表点开某个 B 站作品：直接展示已经解析好的结果卡
+        Parsed carried = pendingParsed;
+        if (carried != null) {
+            pendingParsed = null;
+            lastLink = BiliSpaceApi.workUrl(carried.bvid);
+            input.setText(lastLink);
+            recordHistory(lastLink, carried.title, carried.platform, carried.cover);
+            applyParsed(carried);
             return;
         }
         // 记录页点「重新解析」：直接开始解析这个链接
@@ -467,7 +480,7 @@ public class MainActivity extends Activity {
         root.addView(composer, clp);
 
         input = new EditText(this);
-        input.setHint("粘贴任意平台链接，或 BV 号");
+        input.setHint("粘贴视频链接或个人主页，或 BV 号");
         input.setHintTextColor(ui.faint);
         input.setTextSize(14.5f);
         input.setTextColor(ui.ink);
@@ -621,6 +634,21 @@ public class MainActivity extends Activity {
         videoMeta.setPadding(0, ui.dp(10), 0, 0);
         resultBox.addView(videoMeta);
 
+        // 统计数据胶囊行：播放/点赞/收藏/评论/分享等，各平台有啥显示啥
+        LinearLayout statStrip = new LinearLayout(this);
+        statStrip.setOrientation(LinearLayout.HORIZONTAL);
+        HorizontalScrollView statHsv = new HorizontalScrollView(this);
+        statHsv.setHorizontalScrollBarEnabled(false);
+        statsRow = new LinearLayout(this);
+        statsRow.setOrientation(LinearLayout.HORIZONTAL);
+        statHsv.addView(statsRow);
+        statStrip.addView(statHsv, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        slp.topMargin = ui.dp(8);
+        resultBox.addView(statStrip, slp);
+
         // 清晰度
         qualityBox = new LinearLayout(this);
         qualityBox.setOrientation(LinearLayout.VERTICAL);
@@ -728,6 +756,9 @@ public class MainActivity extends Activity {
     private LinearLayout buildHomeBox() {
         LinearLayout box = ui.filledCard();
         box.addView(ui.sectionTitle("支持平台"));
+        TextView subTitle = ui.text("视频 / 图集 / 个人主页，粘贴链接即可解析", 11.5f, ui.muted, false);
+        subTitle.setPadding(0, ui.dp(2), 0, 0);
+        box.addView(subTitle);
 
         // 平台图标墙：点击 → 跳到对应平台 App 去复制链接（复制后回到本 App 一键解析）
         //             长按 → 只改输入框提示，不跳转
@@ -1122,14 +1153,16 @@ public class MainActivity extends Activity {
         showSkeleton(true);
         if (homeBox != null) homeBox.setVisibility(View.GONE);
         final Prefs prefs = new Prefs(this);
+        final String url = lastLink;
         final int gen = ++parseGen;
         parseFuture = pool.submit(() -> {
             try {
-                // 快手分享链：先本地探测是不是「主页」（INIT_STATE 里有 feeds 列表）。
-                // 是就跳主页批量页；不是（单作品）就继续走原来的单作品解析。
+                // 主页分支统一在这里探测，并且**所有成功分支都走同一个 recordHistory**，
+                // 从结构上避免「解析成功但忘了写历史」的问题。
                 if (Platforms.KUAISHOU.equals(Platforms.detect(text))) {
                     try {
                         final KuaishouApi.ProfileResult profile = KuaishouApi.parseProfile(text);
+                        recordHistory(url, profile.title, Platforms.KUAISHOU, profile.cover);
                         main.post(() -> {
                             if (isFinishing() || isDestroyed()) return;
                             if (gen != parseGen) return;
@@ -1140,7 +1173,23 @@ public class MainActivity extends Activity {
                         // 单作品链接：parseProfile 会抛「没有作品列表」，落回正常解析
                     }
                 }
+                if (Platforms.BILI.equals(Platforms.detect(text))
+                        && BiliSpaceApi.looksLikeSpace(text)) {
+                    try {
+                        final BiliSpaceApi.SpaceResult space = BiliSpaceApi.parseSpace(text);
+                        recordHistory(url, space.title, Platforms.BILI, space.cover);
+                        main.post(() -> {
+                            if (isFinishing() || isDestroyed()) return;
+                            if (gen != parseGen) return;
+                            openBiliSpace(text, space);
+                        });
+                        return;
+                    } catch (Exception notSpace) {
+                        // b23.tv 视频短链或主页暂时不可用：落回单视频解析
+                    }
+                }
                 final Parsed r = Engine.parseAuto(text, prefs);
+                recordHistory(url, r.title, r.platform, r.cover);
                 main.post(() -> {
                 if (isFinishing() || isDestroyed()) return;
                     if (gen != parseGen) return; // 已被取消，别再改界面
@@ -1160,6 +1209,25 @@ public class MainActivity extends Activity {
                 });
             }
         });
+    }
+
+    /**
+     * 唯一的历史写入口：startParse 的每条成功分支都会调它。
+     * 放在后台线程（SharedPreferences 线程安全），即使后续界面跳转/主题切换也不影响记录。
+     */
+    private void recordHistory(String url, String title, String platform, String cover) {
+        if (url == null || url.trim().isEmpty()) return;
+        try {
+            History.Item it = new History.Item();
+            it.url = url.trim();
+            it.title = title == null ? "" : title;
+            it.platform = platform == null ? "" : platform;
+            it.cover = cover == null ? "" : cover;
+            it.at = System.currentTimeMillis();
+            Prefs.get(getApplicationContext()).setHistoryJson(
+                    History.add(Prefs.get(getApplicationContext()).historyJson(), it, 12));
+        } catch (Throwable ignored) {
+        }
     }
 
     /** 用户主动取消：打断正在跑的任务，晚到的结果按代次丢弃。 */
@@ -1237,19 +1305,7 @@ public class MainActivity extends Activity {
         cover.setImageDrawable(null);
         loadCover(r.cover);
         current = r;
-
-        // 记一条历史（url 去重、最多 12 条），失败不影响解析结果
-        try {
-            Prefs prefs = new Prefs(this);
-            History.Item it = new History.Item();
-            it.url = lastLink;
-            it.title = r.title;
-            it.platform = r.platform;
-            it.cover = r.cover;
-            it.at = System.currentTimeMillis();
-            prefs.setHistoryJson(History.add(prefs.historyJson(), it, 12));
-        } catch (Throwable ignored) {
-        }
+        // 历史由 startParse 的 recordHistory 统一写入（不再在这里重复写）
         currentTitle = r.title;
         currentPic = r.cover;
         qualities = r.qualities;
@@ -1276,16 +1332,9 @@ public class MainActivity extends Activity {
             if (r.durationMs > 0) facts.add(fmtDur(r.durationMs / 1000));
             if (r.width > 0 && r.height > 0) facts.add(r.width + "×" + r.height);
         }
-        // 作品统计（尽力而为，有就显示）：播放 / 点赞 / 收藏 / 评论 / 分享
-        if (r.viewCount > 0) facts.add("▶ " + fmtCount(r.viewCount));
-        if (r.likeCount > 0) facts.add("♥ " + fmtCount(r.likeCount));
-        if (r.favoriteCount > 0) facts.add("☆ " + fmtCount(r.favoriteCount));
-        if (r.commentCount > 0) facts.add("💬 " + fmtCount(r.commentCount));
-        if (r.forwardCount > 0) facts.add("↗ " + fmtCount(r.forwardCount));
-        if (r.coinCount > 0) facts.add("◉ " + fmtCount(r.coinCount));
-        if (r.danmakuCount > 0) facts.add("弹 " + fmtCount(r.danmakuCount));
         if (r.isDash()) facts.add(r.bvid);
         videoMeta.setText(joinDot(facts));
+        fillStatsChips(r);
 
         if (r.isDash()) {
             qualityBox.setVisibility(View.VISIBLE);
@@ -1330,6 +1379,33 @@ public class MainActivity extends Activity {
         if (pureGallery) say("解析完成（图文，可保存原图）");
         else if (mixed) say("解析完成（视频 + " + r.images.size() + " 张图）");
         else say(r.isDash() ? "解析完成" : "解析完成（单文件）");
+    }
+
+    /** 统计胶囊行：各平台有的数字就渲染成独立胶囊，没有就整行隐藏。 */
+    private void fillStatsChips(Parsed r) {
+        statsRow.removeAllViews();
+        Object[][] items = {
+                {"播放", r.viewCount, "▶"},
+                {"点赞", r.likeCount, "♥"},
+                {"收藏", r.favoriteCount, "☆"},
+                {"评论", r.commentCount, "💬"},
+                {"分享", r.forwardCount, "↗"},
+                {"投币", r.coinCount, "◉"},
+                {"弹幕", r.danmakuCount, "弹"},
+        };
+        for (Object[] item : items) {
+            long v = (Long) item[1];
+            if (v <= 0) continue;
+            TextView chip = ui.labelMedium((String) item[2] + " " + (String) item[0] + " " + fmtCount(v));
+            chip.setTextColor(ui.onAccentContainer);
+            chip.setBackgroundColor(ui.accentContainer);
+            chip.setPadding(ui.dp(9), ui.dp(4), ui.dp(9), ui.dp(4));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.rightMargin = ui.dp(6);
+            statsRow.addView(chip, lp);
+        }
+        statsRow.setVisibility(statsRow.getChildCount() > 0 ? View.VISIBLE : View.GONE);
     }
 
     private void fillQualities(List<Quality> qs) {
@@ -1741,20 +1817,22 @@ public class MainActivity extends Activity {
     /** 打开快手主页作品列表页；已解析结果走静态传递，避免重复请求。 */
     private void openProfile(String link, KuaishouApi.ProfileResult result) {
         ProfileActivity.pending = result;
-        // 主页也记一条历史（和单作品一样，url 去重、最多 12 条），失败不影响跳转
-        try {
-            History.Item h = new History.Item();
-            h.url = link;
-            h.title = result.title;
-            h.platform = Platforms.KUAISHOU;
-            h.cover = result.cover;
-            h.at = System.currentTimeMillis();
-            Prefs prefs = new Prefs(this);
-            prefs.setHistoryJson(History.add(prefs.historyJson(), h, 12));
-        } catch (Throwable ignored) {
-        }
         Intent it = new Intent(this, ProfileActivity.class);
         it.putExtra(ProfileActivity.EXTRA_LINK, link);
+        it.putExtra(ProfileActivity.EXTRA_PLATFORM, Platforms.KUAISHOU);
+        startActivityProfile(it);
+    }
+
+    /** 打开 B 站个人主页作品列表页。 */
+    private void openBiliSpace(String link, BiliSpaceApi.SpaceResult space) {
+        ProfileActivity.pendingBili = space;
+        Intent it = new Intent(this, ProfileActivity.class);
+        it.putExtra(ProfileActivity.EXTRA_LINK, link);
+        it.putExtra(ProfileActivity.EXTRA_PLATFORM, Platforms.BILI);
+        startActivityProfile(it);
+    }
+
+    private void startActivityProfile(Intent it) {
         try {
             startActivity(it);
         } finally {

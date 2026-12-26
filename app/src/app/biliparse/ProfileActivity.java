@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.Color;
+import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.os.Bundle;
 import android.os.Handler;
@@ -16,6 +17,7 @@ import android.widget.BaseAdapter;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.GridView;
+import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -35,25 +37,29 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadFactory;
 
 /**
- * 快手主页批量：把主页分享链（v.kuaishou.com/xxx → /fw/user/）里嵌的作品列表
- * 解析出来，顶部展示作者资料，网格展示作品，点开重新解析单作品进统一预览页。
+ * 个人主页作品列表页：支持快手主页分享链与 B 站个人主页（b23.tv / space.bilibili.com）。
  *
- * 纯本地解析（KuaishouApi.parseProfile），不依赖第三方接口。
- * 点开作品时用 photoId 重新解析单作品页 —— 主页 feed 字段不全，视频/图集判断以单作品页为准。
+ * 顶部展示作者头像、昵称、简介与统计；网格展示作品，点开：
+ * - B 站：走完整解析链路拿 DASH/清晰度，回到主界面展示结果卡
+ * - 快手：用 photoId 重解析单作品页，进统一预览页
  */
 public class ProfileActivity extends Activity {
 
     public static final String EXTRA_LINK = "profile_link";
+    public static final String EXTRA_PLATFORM = "profile_platform";
 
     /** 主页链接已在 MainActivity 解析好，静态传递避免重复请求；进程被回收时为空，走 link 重解析。 */
     static KuaishouApi.ProfileResult pending;
+    static BiliSpaceApi.SpaceResult pendingBili;
 
     private Ui ui;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final List<Parsed> works = new ArrayList<>();
     private String link = "";
+    private boolean isBili = false;
+    private String biliMid = "";
+    private int biliPage = 1;
 
-    private KuaishouApi.ProfileResult result;
     private GridView grid;
     private Adapter adapter;
     private TextView loading;
@@ -62,7 +68,7 @@ public class ProfileActivity extends Activity {
     private TextView nameView;
     private TextView bioView;
     private TextView countView;
-    private TextView statsView;
+    private LinearLayout statsRow;
     private Button moreBtn;
     private ExecutorService parsePool;
     private ThreadPoolExecutor thumbPool;
@@ -77,13 +83,17 @@ public class ProfileActivity extends Activity {
         super.onCreate(b);
         Intent it = getIntent();
         link = it == null ? "" : nz(it.getStringExtra(EXTRA_LINK));
+        String plat = it == null ? "" : nz(it.getStringExtra(EXTRA_PLATFORM));
+        isBili = Platforms.BILI.equals(plat);
         if (link.isEmpty()) {
             Toast.makeText(this, "没有主页链接", Toast.LENGTH_SHORT).show();
             finish();
             return;
         }
-        final KuaishouApi.ProfileResult handed = pending;
+        final KuaishouApi.ProfileResult handedKs = pending;
+        final BiliSpaceApi.SpaceResult handedBili = pendingBili;
         pending = null;
+        pendingBili = null;
 
         int maxKb = (int) (Runtime.getRuntime().maxMemory() / 1024 / 8);
         cache = new android.util.LruCache<String, Bitmap>(maxKb) {
@@ -97,10 +107,12 @@ public class ProfileActivity extends Activity {
 
         applyChrome();
         build();
-        if (handed != null && !handed.works.isEmpty()) {
-            showWorks(handed);
+        if (isBili) {
+            if (handedBili != null && !handedBili.works.isEmpty()) showBili(handedBili, false);
+            else loadProfile();
         } else {
-            loadProfile();
+            if (handedKs != null && !handedKs.works.isEmpty()) showKuaishou(handedKs);
+            else loadProfile();
         }
     }
 
@@ -159,13 +171,12 @@ public class ProfileActivity extends Activity {
         bar.setMinimumHeight(ui.dp(56));
         bar.setPadding(ui.dp(4), 0, ui.dp(8), 0);
         bar.addView(ui.iconButton(R.drawable.ic_arrow_back, "返回", this::finish));
-        titleView = ui.titleMedium("快手主页");
+        titleView = ui.titleMedium(isBili ? "B 站主页" : "快手主页");
         titleView.setSingleLine(true);
         titleView.setEllipsize(android.text.TextUtils.TruncateAt.END);
         bar.addView(titleView, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         column.addView(bar);
 
-        // 可滚动主体：作者信息 + 网格 + 加载更多
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
         LinearLayout body = new LinearLayout(this);
@@ -173,58 +184,72 @@ public class ProfileActivity extends Activity {
         scroll.addView(body, new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        // 作者资料头部
-        LinearLayout head = new LinearLayout(this);
-        head.setOrientation(LinearLayout.HORIZONTAL);
-        head.setGravity(Gravity.CENTER_VERTICAL);
-        head.setPadding(ui.dp(16), ui.dp(8), ui.dp(16), ui.dp(12));
+        // 作者资料卡：柔和底色 + 圆形头像 + 昵称/简介 + 统计胶囊行
+        LinearLayout head = ui.filledCard();
+        head.setOrientation(LinearLayout.VERTICAL);
+        head.setPadding(ui.dp(14), ui.dp(14), ui.dp(14), ui.dp(14));
+        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hlp.leftMargin = ui.dp(14);
+        hlp.rightMargin = ui.dp(14);
+        hlp.topMargin = ui.dp(4);
+        body.addView(head, hlp);
+
+        LinearLayout top = new LinearLayout(this);
+        top.setOrientation(LinearLayout.HORIZONTAL);
+        top.setGravity(Gravity.CENTER_VERTICAL);
         avatar = new ImageView(this);
         avatar.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        ui.clipRounded(avatar, 28, ui.surface2);
+        ui.clipRounded(avatar, 30, ui.surface2);
         avatar.setColorFilter(ui.accent);
-        avatar.setImageResource(R.drawable.ic_p_kuaishou);
-        head.addView(avatar, new LinearLayout.LayoutParams(ui.dp(56), ui.dp(56)));
+        avatar.setImageResource(isBili ? R.drawable.ic_p_bili : R.drawable.ic_p_kuaishou);
+        top.addView(avatar, new LinearLayout.LayoutParams(ui.dp(60), ui.dp(60)));
 
         LinearLayout info = new LinearLayout(this);
         info.setOrientation(LinearLayout.VERTICAL);
         info.setPadding(ui.dp(12), 0, 0, 0);
-        titleView.setVisibility(View.GONE); // 昵称放到头部显示，顶栏留空
-
-        // 昵称（大字号）
-        nameView = ui.titleMedium("快手主页");
+        nameView = ui.titleMedium(isBili ? "B 站主页" : "快手主页");
+        nameView.setSingleLine(true);
+        nameView.setEllipsize(android.text.TextUtils.TruncateAt.END);
         info.addView(nameView);
-        // 简介
         bioView = ui.bodyMedium("");
         bioView.setTextColor(ui.ink2);
         bioView.setSingleLine(true);
         bioView.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        bioView.setPadding(0, ui.dp(2), 0, 0);
+        bioView.setPadding(0, ui.dp(3), 0, 0);
         info.addView(bioView);
-        // 统计行：粉丝 / 获赞 / 关注
-        statsView = ui.labelMedium("");
-        statsView.setTextColor(ui.accent);
-        statsView.setPadding(0, ui.dp(6), 0, 0);
-        info.addView(statsView);
-        // 作品数 + 解析来源
         countView = ui.labelMedium("正在解析…");
         countView.setTextColor(ui.muted);
         countView.setPadding(0, ui.dp(3), 0, 0);
         info.addView(countView);
-        head.addView(info, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        body.addView(head);
+        top.addView(info, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        head.addView(top);
+
+        // 统计胶囊行（横向可滚动）
+        statsRow = new LinearLayout(this);
+        statsRow.setOrientation(LinearLayout.HORIZONTAL);
+        HorizontalScrollView shsv = new HorizontalScrollView(this);
+        shsv.setHorizontalScrollBarEnabled(false);
+        shsv.addView(statsRow);
+        LinearLayout.LayoutParams sp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        sp.topMargin = ui.dp(10);
+        head.addView(shsv, sp);
 
         loading = ui.labelMedium("正在解析主页作品…");
         loading.setTextColor(ui.accent);
         loading.setGravity(Gravity.CENTER);
-        loading.setPadding(ui.dp(16), ui.dp(40), ui.dp(16), ui.dp(40));
+        loading.setPadding(ui.dp(16), ui.dp(36), ui.dp(16), ui.dp(36));
         body.addView(loading, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         grid = new GridView(this);
         grid.setNumColumns(3);
-        grid.setHorizontalSpacing(ui.dp(4));
-        grid.setVerticalSpacing(ui.dp(4));
+        grid.setHorizontalSpacing(ui.dp(6));
+        grid.setVerticalSpacing(ui.dp(6));
         grid.setStretchMode(GridView.STRETCH_COLUMN_WIDTH);
+        grid.setClipToPadding(false);
+        grid.setPadding(ui.dp(14), ui.dp(10), ui.dp(14), ui.dp(10));
         grid.setSelector(new ColorDrawable(Color.TRANSPARENT));
         grid.setVerticalScrollBarEnabled(false);
         grid.setBackgroundColor(ui.bg);
@@ -237,15 +262,14 @@ public class ProfileActivity extends Activity {
 
         moreBtn = new Button(this);
         moreBtn.setText("加载更多");
-        moreBtn.setBackgroundColor(ui.accentContainer);
-        moreBtn.setTextColor(ui.onAccentContainer);
+        ui.styleOutlined(moreBtn);
         moreBtn.setVisibility(View.GONE);
         moreBtn.setOnClickListener(v -> loadMore());
         LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        mlp.topMargin = ui.dp(10);
-        mlp.leftMargin = ui.dp(16);
-        mlp.rightMargin = ui.dp(16);
+        mlp.topMargin = ui.dp(6);
+        mlp.leftMargin = ui.dp(14);
+        mlp.rightMargin = ui.dp(14);
         body.addView(moreBtn, mlp);
 
         column.addView(scroll, new LinearLayout.LayoutParams(
@@ -253,14 +277,43 @@ public class ProfileActivity extends Activity {
         setContentView(frame);
     }
 
+    /** 统计胶囊：label + 数字，统一风格。 */
+    private void addStatChip(String label, long value) {
+        if (value <= 0) return;
+        TextView chip = ui.labelMedium(label + "  " + fmtCount(value));
+        chip.setTextColor(ui.onAccentContainer);
+        chip.setBackgroundColor(ui.accentContainer);
+        chip.setPadding(ui.dp(10), ui.dp(4), ui.dp(10), ui.dp(4));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.rightMargin = ui.dp(6);
+        statsRow.addView(chip, lp);
+    }
+
+    private void setHeader(String name, String bio, String cover) {
+        nameView.setText(name.isEmpty() ? "个人主页" : name);
+        bioView.setText(bio.isEmpty() ? "这个人很神秘，什么都没写" : bio);
+        loading.setVisibility(View.GONE);
+        grid.setVisibility(View.VISIBLE);
+        if (!cover.isEmpty()) loadAvatar(cover);
+    }
+
     private void loadProfile() {
         parsePool.execute(() -> {
             try {
-                final KuaishouApi.ProfileResult r = KuaishouApi.parseProfile(link);
-                main.post(() -> {
-                    if (isFinishing() || isDestroyed()) return;
-                    showWorks(r);
-                });
+                if (isBili) {
+                    final BiliSpaceApi.SpaceResult r = BiliSpaceApi.parseSpace(link);
+                    main.post(() -> {
+                        if (isFinishing() || isDestroyed()) return;
+                        showBili(r, false);
+                    });
+                } else {
+                    final KuaishouApi.ProfileResult r = KuaishouApi.parseProfile(link);
+                    main.post(() -> {
+                        if (isFinishing() || isDestroyed()) return;
+                        showKuaishou(r);
+                    });
+                }
             } catch (Exception e) {
                 final String msg = e.getMessage() == null ? "解析失败" : e.getMessage();
                 main.post(() -> {
@@ -273,39 +326,40 @@ public class ProfileActivity extends Activity {
         });
     }
 
-    private void showWorks(KuaishouApi.ProfileResult r) {
-        this.result = r;
+    private void showKuaishou(KuaishouApi.ProfileResult r) {
         works.clear();
         works.addAll(r.works);
-        // 头部资料
-        nameView.setText(r.author.isEmpty() ? "快手主页" : r.author);
-        bioView.setText(r.bio.isEmpty() ? "这个人很神秘，什么都没写" : r.bio);
-        // 统计行：粉丝 / 获赞 / 关注
-        StringBuilder st = new StringBuilder();
-        if (r.fans > 0) st.append("粉丝 ").append(fmtCount(r.fans));
-        if (r.totalLikes > 0) {
-            if (st.length() > 0) st.append("   ");
-            st.append("获赞 ").append(fmtCount(r.totalLikes));
-        }
-        if (r.following > 0) {
-            if (st.length() > 0) st.append("   ");
-            st.append("关注 ").append(fmtCount(r.following));
-        }
-        statsView.setText(st.length() > 0 ? st.toString() : "");
-        statsView.setVisibility(st.length() > 0 ? View.VISIBLE : View.GONE);
+        setHeader(r.author, r.bio, r.cover);
+        statsRow.removeAllViews();
+        addStatChip("粉丝", r.fans);
+        addStatChip("获赞", r.totalLikes);
+        addStatChip("关注", r.following);
         String cnt = "主页公开 " + works.size() + " 个作品";
         if (r.workCount > 0) cnt += " · 共 " + fmtCount(r.workCount) + " 个";
         countView.setText(cnt);
-        loading.setVisibility(View.GONE);
-        grid.setVisibility(View.VISIBLE);
-        if (!r.cover.isEmpty()) loadAvatar(r.cover);
+        moreBtn.setVisibility(View.GONE);
+        adapter.notifyDataSetChanged();
+    }
+
+    private void showBili(BiliSpaceApi.SpaceResult r, boolean append) {
+        biliMid = r.mid;
+        biliPage = r.page;
+        if (!append) works.clear();
+        works.addAll(r.works);
+        setHeader(r.author, r.bio, r.cover);
+        statsRow.removeAllViews();
+        addStatChip("粉丝", r.fans);
+        addStatChip("关注", r.following);
+        addStatChip("投稿", r.totalWorks);
+        countView.setText("已加载 " + works.size() + " 个视频"
+                + (r.totalWorks > works.size() ? " · 共 " + fmtCount(r.totalWorks) + " 个" : ""));
         moreBtn.setVisibility(r.hasMore ? View.VISIBLE : View.GONE);
         adapter.notifyDataSetChanged();
     }
 
     private void loadAvatar(String url) {
         thumbPool.execute(() -> {
-            final Bitmap bm = ImgLoader.decode(url, ui.dp(56) * 2, 160);
+            final Bitmap bm = ImgLoader.decode(url, ui.dp(60) * 2, 160);
             main.post(() -> {
                 if (isFinishing() || isDestroyed() || bm == null) return;
                 avatar.setImageBitmap(bm);
@@ -314,23 +368,68 @@ public class ProfileActivity extends Activity {
         });
     }
 
-    /** 加载更多：快手 graphql 分页要 captcha，本地拉不到；给用户明确说明并引导去浏览器。 */
     private void loadMore() {
-        Toast.makeText(this, "快手主页只公开最近的作品，更多需登录验证；可在浏览器打开主页查看",
-                Toast.LENGTH_LONG).show();
+        if (!isBili) {
+            Toast.makeText(this, "快手主页只公开最近的作品，更多需登录验证；可在浏览器打开主页查看",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        final int next = biliPage + 1;
+        moreBtn.setEnabled(false);
+        moreBtn.setText("加载中…");
+        parsePool.execute(() -> {
+            try {
+                final BiliSpaceApi.SpaceResult r = BiliSpaceApi.parseMore(biliMid, next);
+                main.post(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    moreBtn.setEnabled(true);
+                    moreBtn.setText("加载更多");
+                    showBili(r, true);
+                });
+            } catch (Exception e) {
+                main.post(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    moreBtn.setEnabled(true);
+                    moreBtn.setText("加载更多");
+                    Toast.makeText(ProfileActivity.this,
+                            e.getMessage() == null ? "加载失败" : e.getMessage(), Toast.LENGTH_SHORT).show();
+                });
+            }
+        });
     }
 
-    /**
-     * 点开作品：用 photoId 重新解析单作品页（主页 feed 字段不全，视频会被误判成图集），
-     * 拿到准确的 Parsed 后进统一预览页。重新解析期间用主页 feed 的封面做占位提示。
-     */
+    /** 点开作品：B站走完整解析回主界面；快手重解析单作品进预览页。 */
     private void openWork(int position) {
         if (position < 0 || position >= works.size()) return;
         final Parsed feedWork = works.get(position);
+        if (isBili) {
+            final String bvid = nz(feedWork.bvid);
+            if (bvid.isEmpty()) return;
+            final String videoUrl = BiliSpaceApi.workUrl(bvid);
+            Toast.makeText(this, "正在解析 " + bvid + "…", Toast.LENGTH_SHORT).show();
+            parsePool.execute(() -> {
+                try {
+                    final Parsed full = Engine.parseAuto(videoUrl, new Prefs(this));
+                    main.post(() -> {
+                        if (isFinishing() || isDestroyed()) return;
+                        MainActivity.pendingParsed = full;
+                        Intent it = new Intent(this, MainActivity.class);
+                        it.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                        startActivity(it);
+                        finish();
+                    });
+                } catch (Exception e) {
+                    main.post(() -> Toast.makeText(this,
+                            e.getMessage() == null ? "打开作品失败" : e.getMessage(),
+                            Toast.LENGTH_LONG).show());
+                }
+            });
+            return;
+        }
+
         final String pid = nz(feedWork.photoId);
         final String workUrl = KuaishouApi.workUrl(pid);
         if (workUrl.isEmpty()) {
-            // 没有 photoId：退回用主页 feed 的数据直接预览
             previewDirect(feedWork);
             return;
         }
@@ -340,17 +439,15 @@ public class ProfileActivity extends Activity {
                 final Parsed fresh = KuaishouApi.parse(workUrl);
                 main.post(() -> {
                     if (isFinishing() || isDestroyed()) return;
-                    // 用重解析的真实类型回填角标（photoType 粗判可能错，这是最终矫正）
                     feedWork.kind = fresh.kind;
                     feedWork.photoType = fresh.photoType;
                     feedWork.fileUrl = fresh.fileUrl;
                     feedWork.images = fresh.images;
-                    if (fresh.photoId.isEmpty()) fresh.photoId = pid; // 保留 photoId 供下载刷新
+                    if (fresh.photoId.isEmpty()) fresh.photoId = pid;
                     adapter.notifyDataSetChanged();
                     previewDirect(fresh);
                 });
             } catch (Exception e) {
-                // 重新解析失败：用主页 feed 的数据兜底预览（至少图集能看）
                 main.post(() -> {
                     if (isFinishing() || isDestroyed()) return;
                     previewDirect(feedWork);
@@ -385,7 +482,7 @@ public class ProfileActivity extends Activity {
 
     private int cellPx() {
         int w = getResources().getDisplayMetrics().widthPixels;
-        return (w - ui.dp(6) * 2 - ui.dp(4) * 2) / 3;
+        return (w - ui.dp(14) * 2 - ui.dp(6) * 2) / 3;
     }
 
     private class Adapter extends BaseAdapter {
@@ -414,7 +511,7 @@ public class ProfileActivity extends Activity {
         }
     }
 
-    /** 网格格子：封面 + 视频/图集角标，异步缩略图 + 复用防错位。 */
+    /** 网格格子：封面 + 类型角标 + 底部统计条，异步缩略图 + 复用防错位。 */
     private class Cell extends FrameLayout {
         final ImageView img;
         final TextView badge;
@@ -442,14 +539,12 @@ public class ProfileActivity extends Activity {
             badge = ui.labelMedium("");
             badge.setTextColor(ui.onAccent);
             badge.setBackgroundColor(ui.accent);
-            badge.setGravity(Gravity.CENTER);
             badge.setPadding(ui.dp(6), ui.dp(2), ui.dp(6), ui.dp(2));
             badge.setVisibility(View.GONE);
             addView(badge, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
                     Gravity.TOP | Gravity.END));
 
-            // 底部统计条：播放 / 点赞（半透明黑底）
             statsOverlay = new TextView(ProfileActivity.this);
             statsOverlay.setTextColor(Color.WHITE);
             statsOverlay.setTextSize(10f);
@@ -468,27 +563,25 @@ public class ProfileActivity extends Activity {
             gen++;
             img.setVisibility(View.INVISIBLE);
             img.setImageDrawable(null);
-            // 角标用 photoType 判别（主页 feed 里视频的 mainMvUrls 常为空，只有 photoType 可靠）
             boolean isVideo = "video".equals(p.kind)
-                    || p.photoType.toUpperCase(Locale.ROOT).contains("VIDEO");
+                    || p.photoType.toUpperCase(Locale.ROOT).contains("VIDEO")
+                    || (isBili && !nz(p.bvid).isEmpty());
             badge.setVisibility(View.VISIBLE);
             badge.setText(isVideo ? TAG_VIDEO
                     : (TAG_ALBUM + (p.images != null && p.images.size() > 1
                             ? " " + p.images.size() : "")));
-            // 底部统计：播放 / 点赞
             StringBuilder sb = new StringBuilder();
             if (p.viewCount > 0) sb.append("▶ ").append(fmtCount(p.viewCount));
             if (p.likeCount > 0) {
                 if (sb.length() > 0) sb.append("  ");
                 sb.append("♥ ").append(fmtCount(p.likeCount));
             }
+            if (sb.length() == 0 && p.commentCount > 0) sb.append("💬 ").append(fmtCount(p.commentCount));
             statsOverlay.setText(sb.toString());
             statsOverlay.setVisibility(sb.length() > 0 ? View.VISIBLE : View.GONE);
             skel.setVisibility(View.VISIBLE);
 
-            if (!u.equals(url)) {
-                url = u;
-            }
+            if (!u.equals(url)) url = u;
             final int myGen = gen;
             Bitmap hit = cache.get(u);
             if (hit != null) {

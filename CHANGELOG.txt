@@ -1,4 +1,11 @@
-v3.3.6：单视频解析显示统计数据（未发布）
+v3.3.7：B站个人主页解析 + UI 优化 + 历史记录统一
+· 新增：B站个人主页解析（b23.tv / space.bilibili.com / m.bilibili.com/space）—— 本地读 card（昵称/头像/签名/粉丝/关注）+ arc/search（App UA 免 WBI，每页 30 条，支持加载更多与播放/评论/弹幕数）
+· 新增：主页点开 B站作品走完整解析拿 DASH/清晰度，回到主界面展示结果卡；快手主页仍走单作品重解析进预览页
+· 修复：历史记录写入统一到 startParse 的唯一 recordHistory 入口，所有成功分支（单作品/快手主页/B站主页/主页点开的视频）都会记历史，从结构上杜绝「解析完没加历史」
+· UI：结果卡新增统计胶囊行（播放/点赞/收藏/评论/分享/投币/弹幕），主页页改为作者资料卡 + 统计胶囊 + 圆角网格，首页补充引导副标题与输入框提示
+· 内核仍 v12（本轮未改解析层）；测试新增 TestBiliSpace 192 断言，全套 9 组全绿
+
+v3.3.6：单视频解析显示统计数据
 · 新增：解析结果参数行显示播放/点赞/收藏/评论/分享/投币/弹幕（有就显示，自动万/亿缩写）
 · 新增：Parsed 新增 favoriteCount/coinCount/danmakuCount；viewCount/likeCount/commentCount/forwardCount 启用
 · 适配平台：B站官方(stat.view/like/favorite/reply/coin/share/danmaku)、BugPk 全系(多候选字段名容错)、快手本地(单作品页)、X(favorite=点赞/bookmark=收藏/views.count=播放)、Tikwm(play/digg/comment/share/collect)、微博(numbers 嵌套)

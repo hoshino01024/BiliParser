@@ -3,7 +3,19 @@
 > 手机端「视频解析」App：多平台聚合解析 + 原生播放器 + 下载。零依赖、无 Gradle、手写 View。
 > 旧版长篇历史见 git（bili-android 已建仓，首次提交即 v2.8.7 全量）与 CHANGELOG.txt。
 
-## ✅ 已发版 v3.3.6（2026-12-21 晚）—— 当前最新
+## ⚠️ 本地未发布 v3.3.7（2026-12-26 晚）—— B站主页 + UI + 历史统一
+
+> - **B站个人主页解析**（新类 `BiliSpaceApi.java`，纯本地不进内核）：
+>   - 分享链 `https://b23.tv/ljHPqFe` → 302 到 `m.bilibili.com/space/<mid>`，抠 mid=3493273484135157。
+>   - 作者资料 `x/web-interface/card`（昵称/头像/签名/粉丝/关注）；作品列表 `x/space/arc/search?mid=&ps=30&pn=&order=pubdate`，**必须 App UA + Referer `https://m.bilibili.com/`**（web UA 会 412，WBI 签名也救不了）；每页 30 条，支持分页加载更多；vlist 带 play/comment/video_review/length/bvid/title/pic/author。
+>   - 点开作品：`Engine.parseAuto` 拿完整 DASH/清晰度 → `MainActivity.pendingParsed` → 回到主界面结果卡。
+> - **历史记录结构性修复**：所有成功分支统一走 `MainActivity.recordHistory()`（在 `startParse` 后台线程），删除 `applyParsed` 与 `openProfile` 里分散的写入；主页点开的 B站视频也补记历史。以后新增解析分支只要调 recordHistory 就不会漏。
+> - **UI 优化**：结果卡统计改独立胶囊行 `fillStatsChips`；ProfileActivity 统一支持快手/B站，作者资料卡 + 统计胶囊 + 圆角网格；首页加副标题与输入框提示。
+> - **内核仍 v12**（本轮未改 Provider/BiliApi/KuaishouApi/Platforms/Net，无需重建内核）。
+> - 测试：新增 `test/TestBiliSpace.java`（192 断言，含真实 vlist fixture），全套 9 组全绿。
+> - APK：v3.3.7/code37，sha256 `ba2257f907c53e3f…`；**待发版**。
+
+## ✅ 已发版 v3.3.6（2026-12-21 晚）
 
 > - **发版核对**：Release `v3.3.6` 资产 `BiliParser-v36.apk`（185989 字节，sha256 `a43b6c688aba86cc…`）；线上 update.json v36/3.3.6/带签名/sha256 一致；内核 core-v12.dex（66696 字节，sha256 `8ec609aea98e3894…`）+ 签名 core.json 线上回读 v12 一致。源码已推 main（commit `1bb3e4d` 功能 + `831f813` 发布 + `7fcb933`/`ec27ab7` 内核），工作树 clean。
 > - 本次 `publish-update.mjs` 一次成功（无上次的 422 误判）。8 组离线单测全绿（含 TestStats 22 断言）。
