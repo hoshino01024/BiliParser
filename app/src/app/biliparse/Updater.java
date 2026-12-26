@@ -36,13 +36,16 @@ import java.util.Locale;
  */
 public final class Updater {
 
-    /** 默认更新源；设置页里的「更新源」可以覆盖。仓库名改了就在这里改。 */
+    /**
+     * 默认更新源：国内 Cloudflare Pages（api.荃运荟.cn），国内直连可正常检查更新/下载。
+     * GitHub raw 留作备用，设置页里的「更新源」可以覆盖。
+     */
     public static final String DEFAULT_SOURCE =
-            "https://raw.githubusercontent.com/hoshino01024/BiliParser/main/update.json";
+            "https://api.荃运荟.cn/biliparser/update.json";
 
-    /** 默认解析内核清单（跟 update.json 同目录，一般不用改）。 */
+    /** 默认解析内核清单（跟 update.json 同目录）。 */
     public static final String DEFAULT_CORE_SOURCE =
-            "https://raw.githubusercontent.com/hoshino01024/BiliParser/main/core.json";
+            "https://api.荃运荟.cn/biliparser/core.json";
 
     /** 自动检查内核清单的最小间隔（6 小时）：手动点「热更新」不受此限制。 */
     public static final long CORE_CHECK_INTERVAL_MS = 6L * 3600 * 1000;
@@ -415,6 +418,7 @@ public final class Updater {
             "release-assets.githubusercontent.com",
             "raw.githubusercontent.com",
             "ghproxy.net", "gh-proxy.com", "mirror.ghproxy.com", "ghfast.top",
+            "api.荃运荟.cn", "api.xn--pl1a5b634c.cn",
     };
 
     static boolean apkHostAllowed(String url) {

@@ -3,7 +3,15 @@
 > 手机端「视频解析」App：多平台聚合解析 + 原生播放器 + 下载。零依赖、无 Gradle、手写 View。
 > 旧版长篇历史见 git（bili-android 已建仓，首次提交即 v2.8.7 全量）与 CHANGELOG.txt。
 
-## ✅ 已发版 v3.3.9（2026-12-26 晚）—— 当前最新
+## ⚠️ 本地未发布 v3.3.10（2026-12-26 晚）—— 主页按钮只留 B站 + 国内更新源
+
+> - **主页按钮**：`MainActivity.applyParsed` 只在 `Platforms.BILI` 且有 `authorMid` 时显示「进入 UP 主主页」；其他平台不显示。`openAuthorHome` 简化为仅 B站站内跳转。
+> - **国内更新源**：`Updater.DEFAULT_SOURCE = https://api.荃运荟.cn/biliparser/update.json`，`DEFAULT_CORE_SOURCE = .../core.json`，`APK_HOSTS` 加 `api.荃运荟.cn` 与 `api.xn--pl1a5b634c.cn`。
+> - **Cloudflare Pages**：`api.荃运荟.cn` 是 Pages 项目 `starriver` 的自定义域（账号 `f7753689a0ad96aff2e10bfa1c987cac`）。新增 `publish-cf.mjs`：读 `/root/workspace/.cf-publish-token`（0600，不入库），把 APK/内核/重签清单上传到 `/biliparser/`，保留原站 48 个文件。踩坑：manifest 路径必须带前导 `/`；`check-missing` 返回 `[]` 不可信，直接上传全部资产。
+> - **国内源已同步并核对**：4 个文件匿名 200，sha256 全一致（APK `a9465c4031b5167b…`、core-v14 `13d997a19d7803dd…`、update.json v40 带签名、core.json v14 带签名）。
+> - 内核仍 v14（未改解析层）；APK v3.3.10/code40。**待发 GitHub Release + 推送源码**。
+
+## ✅ 已发版 v3.3.9（2026-12-26 晚）
 
 > - 发版核对：Release `v3.3.9` 资产 `BiliParser-v39.apk`（194181 字节，sha256 `47c92706194e25f3…`）；线上 update.json v39/3.3.9/带签名一致；内核 core-v14.dex（68668 字节，sha256 `13d997a19d7803dd…`）+ 签名 core.json 上线回读一致。源码已推 main（`4f5c461` 功能 + `88996fb` 清单），工作树 clean，发布脚本一次成功。
 

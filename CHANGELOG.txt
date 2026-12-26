@@ -1,3 +1,9 @@
+v3.3.10：主页按钮只留 B站 + 国内更新源（Cloudflare Pages）
+· 调整：单视频结果卡「进入主页」按钮仅 B站显示（其他平台主页本地不稳定，不显示）
+· 更新源：默认检查更新与内核清单改为 https://api.荃运荟.cn/biliparser/（Cloudflare Pages，国内直连）；APK 下载域名白名单加入 api.荃运荟.cn / punycode；GitHub raw 保留为备用
+· 新增：publish-cf.mjs 一键同步 APK/内核/签名清单到 Cloudflare Pages（保留原站全部文件，自动重签清单）
+· 内核仍 v14（本轮未改解析层）
+
 v3.3.9：「进入作者主页」适配全平台
 · 新增：Parsed.authorHomeUrl，各 Provider 尽力提取作者 ID 并拼主页 URL
 · 适配：B站(space.bilibili.com/mid)、快手(c.kuaishou.com/fw/user/eid)、抖音(douyin.com/user/sec_uid)、小红书(xiaohongshu.com/user/profile/id)、微博(weibo.com/u/id)、X(x.com/screen_name)、TikTok(tiktok.com/@unique_id)
