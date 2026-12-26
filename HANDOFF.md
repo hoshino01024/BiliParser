@@ -3,7 +3,11 @@
 > 手机端「视频解析」App：多平台聚合解析 + 原生播放器 + 下载。零依赖、无 Gradle、手写 View。
 > 旧版长篇历史见 git（bili-android 已建仓，首次提交即 v2.8.7 全量）与 CHANGELOG.txt。
 
-## ⚠️ 本地未发布 v3.3.7（2026-12-26 晚）—— B站主页 + UI + 历史统一
+## ✅ 已发版 v3.3.7（2026-12-26 晚）—— 当前最新
+
+> - 发版核对：Release `v3.3.7` 资产 `BiliParser-v37.apk`（190085 字节，sha256 `ba2257f907c53e3f…`）；线上 update.json v37/3.3.7/带签名/sha256 一致；内核 v12 不变（core.json 回读一致）。源码已推 main（commit `7a5bf85` 功能 + `7590c9c` 发布 + `0434c13` 清单），工作树 clean；`publish-update.mjs` 一次成功。
+
+## ⚠️ 历史记录（v3.3.7 发版前，本地构建态）—— B站主页 + UI + 历史统一
 
 > - **B站个人主页解析**（新类 `BiliSpaceApi.java`，纯本地不进内核）：
 >   - 分享链 `https://b23.tv/ljHPqFe` → 302 到 `m.bilibili.com/space/<mid>`，抠 mid=3493273484135157。
